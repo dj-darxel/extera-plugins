@@ -1,28 +1,23 @@
 import base64
 import json
-import os
 import re
-import time
 from typing import Any, Dict, List
 from urllib.parse import parse_qs, unquote, urlparse
 
 from android_utils import copy_to_clipboard, run_on_ui_thread
 from base_plugin import BasePlugin, MenuItemData, MenuItemType
-from client_utils import get_last_fragment, run_on_queue, send_photo
-from org.telegram.messenger import ApplicationLoader, UserConfig
+from client_utils import get_last_fragment
 from ui.alert import AlertDialogBuilder
 from ui.bulletin import BulletinHelper
-from ui.settings import Header, Switch
 
 __id__ = "v2ray_tools"
 __name__ = "V2Ray Tools"
-__description__ = "ابزار کانفیگ V2Ray در منوی پیام: کپی تمیز، نمایش اطلاعات و ساخت QR."
+__description__ = "ابزار کانفیگ V2Ray در منوی پیام: کپی تمیز و نمایش اطلاعات."
 __author__ = "Vira"
-__version__ = "1.0.0"
+__version__ = "1.0.1"
 __icon__ = "exteraPlugins/1"
 __app_version__ = ">=12.5.1"
 __sdk_version__ = ">=1.4.4.3"
-__requirements__ = ["qrcode", "pypng"]
 __category__ = ["tools"]
 
 
@@ -95,20 +90,6 @@ class V2RayToolsPlugin(BasePlugin):
             )
         )
 
-    # ------------------------------ settings ------------------------------
-
-    def create_settings(self) -> List[Any]:
-        return [
-            Header(text="V2Ray"),
-            Switch(
-                key="qr_to_saved",
-                text="QR رو به Saved Messages بفرست",
-                default=True,
-                subtext="خاموش باشه، QR به چت فعلی می‌ره",
-                icon="msg_link",
-            ),
-        ]
-
     # ------------------------------ shared utils ------------------------------
 
     def _message_text(self, ctx: Dict[str, Any]) -> str:
@@ -124,9 +105,6 @@ class V2RayToolsPlugin(BasePlugin):
         owner = getattr(message, "messageOwner", None)
         value = getattr(owner, "message", None) if owner is not None else None
         return str(value).strip() if value else ""
-
-    def _saved_peer(self) -> int:
-        return int(UserConfig.getInstance(UserConfig.selectedAccount).getClientUserId())
 
     def _show_list_dialog(self, title: str, items: List[str], on_pick):
         def show():
@@ -182,50 +160,16 @@ class V2RayToolsPlugin(BasePlugin):
             return
 
         title = f"{len(configs)} کانفیگ پیدا شد"
-        items = ["کپی کانفیگ تمیز", "نمایش اطلاعات", "ساخت QR"]
-        peer = ctx.get("dialog_id")
+        items = ["کپی کانفیگ تمیز", "نمایش اطلاعات"]
 
         def on_pick(which: int):
             if which == 0:
                 copy_to_clipboard("\n".join(configs))
                 BulletinHelper.show_copied_to_clipboard()
-            elif which == 1:
+            else:
                 blocks = [describe_config(c) for c in configs[:5]]
                 if len(configs) > 5:
                     blocks.append(f"... و {len(configs) - 5} کانفیگ دیگه")
                 self._show_text_dialog(title, "\n\n".join(blocks))
-            else:
-                target = self._saved_peer() if self.get_setting("qr_to_saved", True) else peer
-                run_on_queue(lambda: self._send_qr(configs[:5], target))
 
         self._show_list_dialog(title, items, on_pick)
-
-    def _send_qr(self, configs: List[str], target):
-        try:
-            import qrcode
-            from qrcode.image.pure import PyPNGImage
-        except Exception:
-            self.logger.exception("qrcode import failed")
-            BulletinHelper.show_error("کتابخانه‌ی qrcode نصب نشده.")
-            return
-        if target is None:
-            BulletinHelper.show_error("مقصد ارسال مشخص نیست.")
-            return
-
-        cache_dir = str(ApplicationLoader.applicationContext.getCacheDir().getAbsolutePath())
-        sent = 0
-        for index, cfg in enumerate(configs):
-            path = os.path.join(cache_dir, f"v2ray_qr_{int(time.time())}_{index}.png")
-            try:
-                image = qrcode.make(cfg, image_factory=PyPNGImage, box_size=8, border=2)
-                with open(path, "wb") as fh:
-                    image.save(fh)
-                first_line = describe_config(cfg).split("\n")[0:2]
-                send_photo(int(target), path, caption="\n".join(first_line), high_quality=True)
-                sent += 1
-            except Exception:
-                self.logger.exception("QR failed for a config")
-        if sent:
-            BulletinHelper.show_success(f"{sent} QR ارسال شد.")
-        else:
-            BulletinHelper.show_error("ساخت QR ناموفق بود (شاید کانفیگ خیلی طولانیه).")
