@@ -1,0 +1,27 @@
+{
+  "schema": 1,
+  "name": "Vira Plugins",
+  "description": "V2Ray tools for chats.",
+  "author": "Vira",
+  "homepage": "https://github.com/dj-darxel/extera-plugins",
+  "plugins": [
+    {
+      "id": "v2ray_tools",
+      "name": "V2Ray Tools",
+      "description": "ابزار کانفیگ V2Ray در منوی پیام: کپی تمیز، نمایش اطلاعات و ساخت QR.",
+      "author": "Vira",
+      "version": "1.0.0",
+      "icon": "exteraPlugins/1",
+      "app_version": ">=12.5.1",
+      "sdk_version": ">=1.4.4.3",
+      "requirements": "qrcode, pypng",
+      "category": [
+        "tools"
+      ],
+      "file": "v2ray_tools.plugin",
+      "sha256": "b6cda874aca8827c773253791fb8f5c90fd61f2c84630559872dfe309143429b",
+      "size": 9018,
+      "updated_at": "2026-12-18T10:42:37Z"
+    }
+  ]
+}
