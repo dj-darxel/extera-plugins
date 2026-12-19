@@ -1,7 +1,7 @@
 {
   "schema": 1,
   "name": "Vira Plugins",
-  "description": "Handy tools for chats: V2Ray Toolkit and Media Exporter.",
+  "description": "Handy tools for chats: V2Ray Toolkit, Media Exporter and Config Harvester.",
   "author": "Vira",
   "homepage": "https://github.com/dj-darxel/extera-plugins",
   "plugins": [
@@ -39,6 +39,24 @@
       "sha256": "ed3f320ac4c94b5783b224cd7c9eacc2981a2599447527ff165b15a4b86496a3",
       "size": 34911,
       "updated_at": "2026-12-19T09:18:09Z"
+    },
+    {
+      "id": "config_harvester",
+      "name": "Config Harvester",
+      "description": "Collect V2Ray configs from a range of a channel: filter by protocol, remove duplicates, copy or save as a file.",
+      "author": "Vira",
+      "version": "1.0.0",
+      "icon": "exteraPlugins/1",
+      "app_version": ">=12.5.1",
+      "sdk_version": ">=1.4.4.3",
+      "category": [
+        "tools",
+        "chats"
+      ],
+      "file": "config_harvester.plugin",
+      "sha256": "8f46febca2b11d6f5fe8e3b3eceb32e26bfd2074016a568613da8eb9e701c7f4",
+      "size": 36021,
+      "updated_at": "2026-12-19T22:48:36Z"
     }
   ]
 }
