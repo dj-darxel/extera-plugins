@@ -25,9 +25,9 @@
     {
       "id": "media_exporter",
       "name": "Media Exporter",
-      "description": "Scan a range of a channel or chat and export its videos, voices and files (name, time, format, caption) to a sorted .txt file.",
+      "description": "Scan a range of a channel or chat and export its videos, voices and files (name, time, format, caption) to a clean sorted .txt file.",
       "author": "Vira",
-      "version": "1.0.1",
+      "version": "1.1.0",
       "icon": "exteraPlugins/1",
       "app_version": ">=12.5.1",
       "sdk_version": ">=1.4.4.3",
@@ -36,9 +36,9 @@
         "chats"
       ],
       "file": "media_exporter.plugin",
-      "sha256": "5f5cc065de2e51dfba64f61ea47464b0c19e7e70949ef05a21427e6adf91a2a8",
-      "size": 30136,
-      "updated_at": "2026-12-19T09:12:55Z"
+      "sha256": "ed3f320ac4c94b5783b224cd7c9eacc2981a2599447527ff165b15a4b86496a3",
+      "size": 34911,
+      "updated_at": "2026-12-19T09:18:09Z"
     }
   ]
 }

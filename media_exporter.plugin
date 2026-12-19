@@ -27,7 +27,7 @@ __id__ = "media_exporter"
 __name__ = "Media Exporter"
 __description__ = "Scan a range of a channel or chat and export its videos, voices and files (name, time, format, caption) to a sorted .txt file."
 __author__ = "Vira"
-__version__ = "1.0.1"
+__version__ = "1.1.0"
 __icon__ = "exteraPlugins/1"
 __app_version__ = ">=12.5.1"
 __sdk_version__ = ">=1.4.4.3"
@@ -96,11 +96,18 @@ def fmt_duration(seconds: Any) -> str:
     return f"{h}:{m:02d}:{s:02d}" if h else f"{m}:{s:02d}"
 
 
-def fmt_date(ts: int) -> str:
+def fmt_date(ts: int, seconds: bool = True) -> str:
     try:
-        return datetime.fromtimestamp(int(ts)).strftime("%Y-%m-%d %H:%M:%S")
+        return datetime.fromtimestamp(int(ts)).strftime("%Y-%m-%d %H:%M:%S" if seconds else "%Y-%m-%d %H:%M")
     except Exception:
         return str(ts)
+
+
+def one_line(text: str, limit: int = 200, sep: str = " / ") -> str:
+    """Collapse a multi-line caption into one clean line."""
+    parts = [re.sub(r"\s+", " ", line).strip() for line in (text or "").splitlines()]
+    joined = sep.join(p for p in parts if p)
+    return joined if len(joined) <= limit else joined[: limit - 1].rstrip() + "\u2026"
 
 
 def classify_message(msg: Any) -> Optional[Dict[str, Any]]:
@@ -196,24 +203,119 @@ def sort_items(items: List[Dict[str, Any]], mode: int) -> List[Dict[str, Any]]:
     return sorted(items, key=by_time)
 
 
-def build_report(meta: Dict[str, Any], items: List[Dict[str, Any]], include_links: bool = True, include_captions: bool = True) -> str:
-    bar = "=" * 36
-    thin = "-" * 36
+KIND_TITLE = {"video": "Video", "round": "Round video", "voice": "Voice", "audio": "Audio", "file": "File"}
+KIND_PLURAL = {"video": "videos", "round": "round videos", "voice": "voices", "audio": "audio", "file": "files"}
+KIND_SINGULAR = {"video": "video", "round": "round video", "voice": "voice", "audio": "audio", "file": "file"}
+STYLES = ["Clean", "Detailed", "Compact (one line each)"]
+
+
+def _kind_word(kind: str, count: int) -> str:
+    return KIND_SINGULAR[kind] if count == 1 else KIND_PLURAL[kind]
+
+
+def _summary(meta: Dict[str, Any], items: List[Dict[str, Any]]):
     counts: Dict[str, int] = {}
     for it in items:
         counts[it["kind"]] = counts.get(it["kind"], 0) + 1
-    count_line = ", ".join(f"{counts[k]} {KIND_LABEL[k].lower()}" for k in KIND_ORDER if k in counts) or "none"
-    total_size = sum(i["size"] for i in items)
+    count_line = ", ".join(f"{counts[k]} {_kind_word(k, counts[k])}" for k in KIND_ORDER if k in counts) or "none"
+    return count_line, human_size(sum(i["size"] for i in items))
 
+
+def _scanned_text(meta: Dict[str, Any]) -> str:
+    return f"{meta.get('scanned', 0)} messages scanned" + (" (safety limit reached)" if meta.get("capped") else "")
+
+
+def _kind_headers(items: List[Dict[str, Any]], sort_is_type: bool):
+    """Yield (item, header_or_None); header appears when the kind changes in Type sort."""
+    last = None
+    totals: Dict[str, int] = {}
+    for it in items:
+        totals[it["kind"]] = totals.get(it["kind"], 0) + 1
+    for it in items:
+        header = None
+        if sort_is_type and it["kind"] != last:
+            header = f"\u2500\u2500 {_kind_word(it['kind'], totals[it['kind']]).upper()} ({totals[it['kind']]}) \u2500\u2500"
+            last = it["kind"]
+        yield it, header
+
+
+def _report_clean(meta, items, include_links, include_captions) -> str:
+    count_line, total_size = _summary(meta, items)
+    chat = meta.get("title", "") + (f"  @{meta['username']}" if meta.get("username") else "")
+    out = [
+        f"MEDIA EXPORT \u00B7 {chat}",
+        f"Range: {meta.get('range', '')} \u00B7 {_scanned_text(meta)}",
+        f"Items: {len(items)} ({count_line}) \u00B7 {total_size}",
+        f"Sorted: {str(meta.get('sort', '')).lower()} \u00B7 Exported {fmt_date(time.time(), seconds=False)}",
+        "",
+        "\u2500" * 40,
+    ]
+    width = len(str(len(items)))
+    pad = " " * (width + 2)
+    for n, (it, header) in enumerate(_kind_headers(items, meta.get("sort") == "Type"), 1):
+        if header:
+            out += ["", header]
+        out.append("")
+        out.append(f"{str(n).rjust(width)}  {it['name']}")
+        facts = [KIND_TITLE[it["kind"]]]
+        if it["ext"]:
+            facts.append(it["ext"])
+        dur = fmt_duration(it["duration"])
+        if dur:
+            facts.append(dur)
+        facts.append(human_size(it["size"]))
+        out.append(pad + " \u00B7 ".join(facts))
+        out.append(pad + f"{fmt_date(it['date'], seconds=False)} \u00B7 #{it['id']}")
+        if include_captions and it["caption"]:
+            out.append(pad + one_line(it["caption"]))
+        if include_links and meta.get("link_base"):
+            out.append(pad + f"{meta['link_base']}/{it['id']}")
+    if not items:
+        out += ["", "No matching media found in this range."]
+    return "\n".join(out) + "\n"
+
+
+def _report_compact(meta, items, include_links, include_captions) -> str:
+    count_line, total_size = _summary(meta, items)
+    out = [
+        f"MEDIA EXPORT \u00B7 {meta.get('title', '')} \u00B7 {len(items)} items ({count_line}) \u00B7 {total_size}",
+        f"{meta.get('range', '')} \u00B7 sorted: {str(meta.get('sort', '')).lower()} \u00B7 {fmt_date(time.time(), seconds=False)}",
+        "",
+    ]
+    width = len(str(len(items)))
+    for n, it in enumerate(items, 1):
+        cols = [
+            str(n).rjust(width),
+            fmt_date(it["date"], seconds=False),
+            KIND_TITLE[it["kind"]],
+            it["ext"] or "?",
+            human_size(it["size"]),
+            fmt_duration(it["duration"]) or "-",
+            it["name"],
+        ]
+        if include_captions and it["caption"]:
+            cols.append(one_line(it["caption"], 90))
+        if include_links and meta.get("link_base"):
+            cols.append(f"{meta['link_base']}/{it['id']}")
+        out.append(" | ".join(cols))
+    if not items:
+        out.append("No matching media found in this range.")
+    return "\n".join(out) + "\n"
+
+
+def _report_detailed(meta, items, include_links, include_captions) -> str:
+    bar = "=" * 36
+    thin = "-" * 36
+    count_line, total_size = _summary(meta, items)
     out = [
         "MEDIA EXPORT",
         bar,
         f"Chat: {meta.get('title', '')}" + (f" (@{meta['username']})" if meta.get("username") else ""),
         f"Range: {meta.get('range', '')}",
-        f"Scanned: {meta.get('scanned', 0)} messages" + (" (stopped at the safety limit)" if meta.get("capped") else ""),
+        f"Scanned: {_scanned_text(meta)}",
         f"Types: {meta.get('types', '')}",
         f"Sorted by: {meta.get('sort', '')}",
-        f"Items: {len(items)} ({count_line}) \u00B7 total {human_size(total_size)}",
+        f"Items: {len(items)} ({count_line}) \u00B7 total {total_size}",
         f"Exported: {fmt_date(time.time())} (device local time)",
         bar,
         "",
@@ -222,8 +324,7 @@ def build_report(meta: Dict[str, Any], items: List[Dict[str, Any]], include_link
         out.append(f"[{n}] {KIND_LABEL[it['kind']]}")
         out.append(f"Name: {it['name']}")
         out.append(f"Date: {fmt_date(it['date'])}")
-        fmt = it["ext"] or "?"
-        out.append(f"Format: {fmt}" + (f" ({it['mime']})" if it["mime"] else ""))
+        out.append(f"Format: {it['ext'] or '?'}" + (f" ({it['mime']})" if it["mime"] else ""))
         detail = [f"Size: {human_size(it['size'])}"]
         dur = fmt_duration(it["duration"])
         if dur:
@@ -242,6 +343,12 @@ def build_report(meta: Dict[str, Any], items: List[Dict[str, Any]], include_link
     if not items:
         out.append("No matching media found in this range.")
     return "\n".join(out) + "\n"
+
+
+def build_report(meta: Dict[str, Any], items: List[Dict[str, Any]], include_links: bool = True,
+                 include_captions: bool = True, style: int = 0) -> str:
+    builder = (_report_clean, _report_detailed, _report_compact)[style if style in (0, 1, 2) else 0]
+    return builder(meta, items, include_links, include_captions)
 
 
 # ------------------------------- history scanner -------------------------------
@@ -590,6 +697,7 @@ class MediaExporterPlugin(BasePlugin):
     def create_settings(self) -> List[Any]:
         items: List[Any] = [Header(text="Media Exporter")]
         factories = (
+            lambda: Selector(key="output_style", text="Output style", default=0, items=STYLES),
             lambda: Selector(key="default_sort", text="Default sort", default=0, items=SORTS),
             lambda: Switch(key="include_links", text="Include message links", default=True),
             lambda: Switch(key="include_captions", text="Include captions", default=True),
@@ -730,6 +838,7 @@ class MediaExporterPlugin(BasePlugin):
                 meta, sort_items(items, sort_mode),
                 include_links=bool(self.get_setting("include_links", True)),
                 include_captions=bool(self.get_setting("include_captions", True)),
+                style=int(self.get_setting("output_style", 0) or 0),
             )
             if error:
                 report += f"\nNOTE: the scan stopped early because of an error ({error}). The list above may be incomplete.\n"
