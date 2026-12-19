@@ -7,10 +7,10 @@
   "plugins": [
     {
       "id": "v2ray_tools",
-      "name": "V2Ray Tools",
-      "description": "ابزار کانفیگ V2Ray در منوی پیام: کپی تمیز و نمایش اطلاعات.",
+      "name": "V2Ray Toolkit",
+      "description": "Clean, inspect, mask, rename and copy V2Ray configs from any message.",
       "author": "Vira",
-      "version": "1.0.1",
+      "version": "1.1.0",
       "icon": "exteraPlugins/1",
       "app_version": ">=12.5.1",
       "sdk_version": ">=1.4.4.3",
@@ -18,9 +18,9 @@
         "tools"
       ],
       "file": "v2ray_tools.plugin",
-      "sha256": "8880eadbff4971d73eff11fbd4a262fd1ed3259f0292de24904639b09c481b4d",
-      "size": 6579,
-      "updated_at": "2026-12-18T10:48:19Z"
+      "sha256": "567b022429393b18e5c8641bec6b66d0c7d33979bca6068cbc8b6238fc45310b",
+      "size": 26507,
+      "updated_at": "2026-12-19T04:19:52Z"
     }
   ]
 }

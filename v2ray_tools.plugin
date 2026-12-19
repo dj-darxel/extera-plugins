@@ -1,25 +1,30 @@
 import base64
 import json
 import re
+import traceback
 from typing import Any, Dict, List
-from urllib.parse import parse_qs, unquote, urlparse
+from urllib.parse import parse_qs, quote, unquote, urlparse
 
-from android_utils import copy_to_clipboard, run_on_ui_thread
+from android_utils import OnClickListener, copy_to_clipboard, log, run_on_ui_thread
 from base_plugin import BasePlugin, MenuItemData, MenuItemType
 from client_utils import get_last_fragment
+from hook_utils import find_class
+from java import dynamic_proxy, jclass
 from ui.alert import AlertDialogBuilder
 from ui.bulletin import BulletinHelper
+from ui.settings import Divider, Header, Input, Switch
 
 __id__ = "v2ray_tools"
-__name__ = "V2Ray Tools"
-__description__ = "ابزار کانفیگ V2Ray در منوی پیام: کپی تمیز و نمایش اطلاعات."
+__name__ = "V2Ray Toolkit"
+__description__ = "Clean, inspect, mask, rename and copy V2Ray configs from any message."
 __author__ = "Vira"
-__version__ = "1.0.1"
+__version__ = "1.1.0"
 __icon__ = "exteraPlugins/1"
 __app_version__ = ">=12.5.1"
 __sdk_version__ = ">=1.4.4.3"
 __category__ = ["tools"]
 
+TAG = "[V2RayToolkit]"
 
 CONFIG_RE = re.compile(
     r"(?:vmess|vless|trojan|ssr|ss|hysteria2|hysteria|hy2|tuic|wireguard)://[^\s<>\"']+",
@@ -27,6 +32,31 @@ CONFIG_RE = re.compile(
 )
 INVISIBLE_RE = re.compile("[\u200b\u200c\u200d\u200e\u200f\u202a-\u202e\u2066-\u2069\ufeff]")
 TRAILING_JUNK = ".,;:!?)]}\u060c\u061b\u00bb\u201d"
+
+PROTO_LABEL = {
+    "vless": "VLESS", "vmess": "VMess", "trojan": "Trojan", "ss": "SS", "ssr": "SSR",
+    "hysteria2": "Hysteria2", "hy2": "Hysteria2", "hysteria": "Hysteria",
+    "tuic": "TUIC", "wireguard": "WireGuard",
+}
+PROTO_COLOR = {
+    "vless": 0xFF4DA3FF, "vmess": 0xFFF5A623, "trojan": 0xFFFF6B81, "ss": 0xFF4CD964,
+    "ssr": 0xFF4CD964, "hysteria2": 0xFFB58CFF, "hy2": 0xFFB58CFF, "hysteria": 0xFFB58CFF,
+    "tuic": 0xFF2DD4BF, "wireguard": 0xFF9CA3AF,
+}
+NET_LABEL = {
+    "ws": "WS", "grpc": "gRPC", "tcp": "TCP", "h2": "H2", "http": "HTTP", "kcp": "mKCP",
+    "quic": "QUIC", "httpupgrade": "HTTPUpgrade", "xhttp": "XHTTP", "splithttp": "SplitHTTP",
+}
+SEC_LABEL = {"tls": "TLS", "reality": "Reality", "xtls": "XTLS"}
+COUNTRY_WORDS = {
+    "germany": "DE", "netherlands": "NL", "france": "FR", "united kingdom": "GB", "england": "GB",
+    "united states": "US", "usa": "US", "turkey": "TR", "russia": "RU", "finland": "FI", "sweden": "SE",
+    "canada": "CA", "japan": "JP", "singapore": "SG", "iran": "IR", "emirates": "AE", "india": "IN",
+    "poland": "PL", "switzerland": "CH", "italy": "IT", "spain": "ES", "hong kong": "HK", "korea": "KR",
+    "australia": "AU", "norway": "NO", "ukraine": "UA", "romania": "RO", "bulgaria": "BG", "latvia": "LV",
+}
+COUNTRY_CODES = set(COUNTRY_WORDS.values())
+GENERIC_TLDS = {"io", "co", "me", "tv", "cc", "ai", "ws", "to", "fm", "gg", "sh", "ly", "vc", "so", "ac", "im"}
 
 
 # ----------------------------- helpers (pure python) -----------------------------
@@ -41,56 +71,548 @@ def extract_configs(text: str) -> List[str]:
     return result
 
 
-def describe_config(cfg: str) -> str:
-    """Human readable summary of a config (the secret id/password is NOT shown)."""
+def _b64decode(raw: str) -> str:
+    raw = raw.strip().replace("-", "+").replace("_", "/")
+    raw += "=" * (-len(raw) % 4)
+    return base64.b64decode(raw).decode("utf-8", "ignore")
+
+
+def _flag_for(name: str, host: str) -> str:
+    for i in range(len(name) - 1):
+        a, b = ord(name[i]), ord(name[i + 1])
+        if 0x1F1E6 <= a <= 0x1F1FF and 0x1F1E6 <= b <= 0x1F1FF:
+            return name[i] + name[i + 1]
+    low = name.lower()
+    for word, code in COUNTRY_WORDS.items():
+        if re.search(r"(?<![a-z])" + re.escape(word) + r"(?![a-z])", low):
+            return chr(0x1F1E6 + ord(code[0]) - 65) + chr(0x1F1E6 + ord(code[1]) - 65)
+    for code in re.findall(r"(?<![A-Za-z])([A-Z]{2})(?![A-Za-z])", name):
+        if code in COUNTRY_CODES:
+            return chr(0x1F1E6 + ord(code[0]) - 65) + chr(0x1F1E6 + ord(code[1]) - 65)
+    tld = host.rsplit(".", 1)[-1].lower() if "." in host else ""
+    if len(tld) == 2 and tld.isalpha() and tld not in GENERIC_TLDS:
+        return chr(0x1F1E6 + ord(tld[0]) - 97) + chr(0x1F1E6 + ord(tld[1]) - 97)
+    return "\U0001F310"
+
+
+def parse_config(cfg: str) -> Dict[str, Any]:
     scheme = cfg.split("://", 1)[0].lower()
-    rows: Dict[str, Any] = {"پروتکل": scheme}
+    info: Dict[str, Any] = {
+        "raw": cfg, "scheme": scheme, "name": "", "host": "", "port": "",
+        "net": "", "security": "", "sni": "", "insecure": False,
+    }
     try:
         if scheme == "vmess":
-            raw = cfg[len("vmess://"):].split("#", 1)[0].strip()
-            raw = raw.replace("-", "+").replace("_", "/")
-            raw += "=" * (-len(raw) % 4)
-            data = json.loads(base64.b64decode(raw).decode("utf-8", "ignore"))
-            rows["نام"] = data.get("ps")
-            rows["آدرس"] = data.get("add")
-            rows["پورت"] = data.get("port")
-            rows["شبکه"] = data.get("net")
-            rows["امنیت"] = data.get("tls")
-            rows["SNI"] = data.get("sni") or data.get("host")
+            data = json.loads(_b64decode(cfg[len("vmess://"):].split("#", 1)[0]))
+            info["name"] = str(data.get("ps") or "")
+            info["host"] = str(data.get("add") or "")
+            info["port"] = str(data.get("port") or "")
+            info["net"] = str(data.get("net") or "")
+            info["security"] = "tls" if str(data.get("tls") or "").lower() == "tls" else "none"
+            info["sni"] = str(data.get("sni") or data.get("host") or "")
+            bad = str(data.get("allowInsecure", "")).lower() in ("1", "true")
+            info["insecure"] = bad or info["security"] == "none"
         else:
             u = urlparse(cfg)
-            q = {k: v[0] for k, v in parse_qs(u.query).items()}
+            q = {k.lower(): v[0] for k, v in parse_qs(u.query).items()}
+            host = u.hostname or ""
+            port = None
             try:
                 port = u.port
             except ValueError:
-                port = None
-            rows["نام"] = unquote(u.fragment) if u.fragment else None
-            rows["آدرس"] = u.hostname
-            rows["پورت"] = port
-            rows["شبکه"] = q.get("type")
-            rows["امنیت"] = q.get("security")
-            rows["SNI"] = q.get("sni")
+                pass
+            if scheme in ("ss", "ssr"):
+                body = cfg.split("://", 1)[1].split("#", 1)[0].split("?", 1)[0]
+                if "@" not in body:
+                    try:
+                        tail = _b64decode(body).rsplit("@", 1)[-1]
+                        host, _, p = tail.rpartition(":")
+                        port = int(p) if p.isdigit() else None
+                    except Exception:
+                        host, port = "", None
+            default_sec = "tls" if scheme == "trojan" else "none" if scheme == "vless" else ""
+            info["name"] = unquote(u.fragment or "")
+            info["host"] = host
+            info["port"] = str(port or "")
+            info["net"] = q.get("type", "")
+            info["security"] = q.get("security") or default_sec
+            info["sni"] = q.get("sni", "")
+            bad = q.get("allowinsecure", "") in ("1", "true") or q.get("insecure", "") in ("1", "true")
+            no_tls = scheme in ("vless", "trojan") and info["security"] in ("", "none")
+            info["insecure"] = bad or no_tls
     except Exception:
-        rows["وضعیت"] = "خوندن جزئیات ممکن نشد"
-    return "\n".join(f"{k}: {v}" for k, v in rows.items() if v not in (None, ""))
+        log(f"{TAG} parse failed: {traceback.format_exc()}")
+    info["flag"] = _flag_for(info["name"], info["host"])
+    clean_name = info["name"].replace(info["flag"], "", 1).strip() if info["flag"] in info["name"] else info["name"]
+    info["title"] = clean_name or info["host"] or "Unnamed"
+    return info
+
+
+def chips_for(info: Dict[str, Any]) -> List[str]:
+    chips = []
+    net = info["net"].lower()
+    if net:
+        chips.append(NET_LABEL.get(net, net.upper()))
+    sec = info["security"].lower()
+    if sec in SEC_LABEL:
+        chips.append(SEC_LABEL[sec])
+    return chips
+
+
+def summary_text(infos: List[Dict[str, Any]], show_insecure: bool = True) -> str:
+    n = len(infos)
+    counts: Dict[str, int] = {}
+    for i in infos:
+        label = PROTO_LABEL.get(i["scheme"], i["scheme"].upper())
+        counts[label] = counts.get(label, 0) + 1
+    parts = [f"{n} config{'s' if n != 1 else ''}"]
+    parts += [f"{c} {label}" for label, c in sorted(counts.items(), key=lambda kv: -kv[1])]
+    bad = sum(1 for i in infos if i["insecure"])
+    if show_insecure and bad:
+        parts.append(f"\u26A0\uFE0F {bad} insecure")
+    return " \u00B7 ".join(parts)
+
+
+def describe_config(info: Dict[str, Any]) -> str:
+    rows = [
+        ("Name", info["title"]),
+        ("Protocol", PROTO_LABEL.get(info["scheme"], info["scheme"])),
+        ("Address", info["host"]),
+        ("Port", info["port"]),
+        ("Network", info["net"]),
+        ("Security", info["security"]),
+        ("SNI", info["sni"]),
+        ("Warning", "No TLS or insecure mode" if info["insecure"] else ""),
+    ]
+    return "\n".join(f"{k}: {v}" for k, v in rows if v not in (None, ""))
+
+
+def mask_config(cfg: str) -> str:
+    """Hide secrets (UUID, password, keys) so a config can be shared for troubleshooting."""
+    scheme = cfg.split("://", 1)[0].lower()
+    try:
+        if scheme == "vmess":
+            raw, _, frag = cfg[len("vmess://"):].partition("#")
+            data = json.loads(_b64decode(raw))
+            for key in ("id", "pass", "password"):
+                if key in data:
+                    data[key] = "********"
+            out = "vmess://" + base64.b64encode(json.dumps(data, ensure_ascii=False).encode()).decode()
+            return out + ("#" + frag if frag else "")
+        body, hash_, frag = cfg.partition("#")
+        if scheme in ("ss", "ssr") and "@" not in body:
+            return f"{scheme}://********" + (hash_ + frag)
+        out = re.sub(r"^([a-z0-9]+://)([^@/?#]+)@", r"\1********@", body, flags=re.IGNORECASE)
+        out = re.sub(r"((?:pbk|sid|spx|password|obfs-password|auth|psk)=)[^&#]*", r"\1********", out, flags=re.IGNORECASE)
+        return out + hash_ + frag
+    except Exception:
+        return cfg
+
+
+def rename_config(cfg: str, name: str) -> str:
+    scheme = cfg.split("://", 1)[0].lower()
+    try:
+        if scheme == "vmess":
+            data = json.loads(_b64decode(cfg[len("vmess://"):].split("#", 1)[0]))
+            data["ps"] = name
+            return "vmess://" + base64.b64encode(json.dumps(data, ensure_ascii=False).encode()).decode()
+        return cfg.split("#", 1)[0] + "#" + quote(name, safe="")
+    except Exception:
+        return cfg
+
+
+def dedupe_configs(configs: List[str]) -> List[str]:
+    seen, out = set(), []
+    for cfg in configs:
+        i = parse_config(cfg)
+        key = (i["scheme"], i["host"].lower(), i["port"], i["net"], i["sni"].lower())
+        if key not in seen:
+            seen.add(key)
+            out.append(cfg)
+    return out
+
+
+def to_subscription(configs: List[str]) -> str:
+    return base64.b64encode("\n".join(configs).encode("utf-8")).decode()
+
+
+# ------------------------------- UI helpers -------------------------------
+
+Theme = find_class("org.telegram.ui.ActionBar.Theme")
+AndroidUtilities = find_class("org.telegram.messenger.AndroidUtilities")
+
+
+def _dp(value) -> int:
+    try:
+        return int(AndroidUtilities.dp(int(value)))
+    except Exception:
+        return int(value * 3)
+
+
+def _signed(value) -> int:
+    color = int(value) & 0xFFFFFFFF
+    return color - 0x100000000 if color >= 0x80000000 else color
+
+
+def _alpha(color, alpha) -> int:
+    a = max(0, min(255, int(float(alpha) * 255)))
+    return _signed((a << 24) | (int(color) & 0x00FFFFFF))
+
+
+def _theme(name: str, fallback: int) -> int:
+    try:
+        return _signed(Theme.getColor(getattr(Theme, name)))
+    except Exception:
+        return _signed(fallback)
+
+
+class RunnableProxy(dynamic_proxy(jclass("java.lang.Runnable"))):
+    def __init__(self, fn):
+        super().__init__()
+        self.fn = fn
+
+    def run(self):
+        try:
+            self.fn()
+        except Exception:
+            log(f"{TAG} {traceback.format_exc()}")
+
+
+class ToolkitSheet:
+    """Bottom sheet with one card per config and an action bar."""
+
+    def __init__(self, plugin, activity, configs: List[str]):
+        self.plugin = plugin
+        self.activity = activity
+        self.configs = configs
+        self.infos = [parse_config(c) for c in configs]
+        self.selected = set()
+        self.sheet = None
+        self.dialog = None
+        self.cards: Dict[int, Any] = {}
+        self.copy_label = None
+        self.root = None
+
+    # ---- palette ----
+    def _palette(self):
+        text = _theme("key_dialogTextBlack", 0xFFFFFFFF)
+        return {
+            "text": text,
+            "hint": _theme("key_dialogTextHint", 0xFF8A9099),
+            "accent": _theme("key_featuredStickers_addButton", 0xFF3390EC),
+            "red": _theme("key_text_RedBold", 0xFFFF5A5F),
+            "amber": _signed(0xFFF5B942),
+        }
+
+    # ---- small view factories ----
+    def _round(self, fill, radius, stroke=None, stroke_w=1):
+        GradientDrawable = jclass("android.graphics.drawable.GradientDrawable")
+        drawable = GradientDrawable()
+        drawable.setCornerRadius(float(_dp(radius)))
+        drawable.setColor(fill)
+        if stroke is not None:
+            drawable.setStroke(_dp(stroke_w), stroke)
+        return drawable
+
+    def _circle(self, fill, stroke=None):
+        GradientDrawable = jclass("android.graphics.drawable.GradientDrawable")
+        drawable = GradientDrawable()
+        drawable.setShape(GradientDrawable.OVAL)
+        drawable.setColor(fill)
+        if stroke is not None:
+            drawable.setStroke(_dp(2), stroke)
+        return drawable
+
+    def _text(self, text, size, color, bold=False, mono=False):
+        TextView = jclass("android.widget.TextView")
+        Typeface = jclass("android.graphics.Typeface")
+        view = TextView(self.activity)
+        view.setText(str(text))
+        view.setTextColor(color)
+        view.setTextSize(1, float(size))
+        if bold:
+            view.setTypeface(Typeface.DEFAULT_BOLD)
+        elif mono:
+            view.setTypeface(Typeface.MONOSPACE)
+        return view
+
+    def _pill(self, text, color):
+        view = self._text(text, 11, color, bold=True)
+        view.setPadding(_dp(8), _dp(3), _dp(8), _dp(3))
+        view.setBackground(self._round(_alpha(color, 0.16), 12))
+        return view
+
+    # ---- build ----
+    def build(self):
+        LinearLayout = jclass("android.widget.LinearLayout")
+        ScrollView = jclass("android.widget.ScrollView")
+        View = jclass("android.view.View")
+        LayoutHelper = find_class("org.telegram.ui.Components.LayoutHelper")
+        p = self._palette()
+        self.p = p
+        show_insecure = bool(self.plugin.get_setting("warn_insecure", True))
+
+        root = LinearLayout(self.activity)
+        root.setOrientation(LinearLayout.VERTICAL)
+        self.root = root
+
+        header = LinearLayout(self.activity)
+        header.setOrientation(LinearLayout.VERTICAL)
+        header.setPadding(_dp(20), _dp(14), _dp(20), _dp(10))
+        header.addView(self._text("V2Ray Toolkit", 24, p["text"], bold=True), LayoutHelper.createLinear(-2, -2, 0.0, 0, 0, 0, 4))
+        header.addView(self._text(summary_text(self.infos, show_insecure), 14, p["hint"]), LayoutHelper.createLinear(-2, -2))
+        root.addView(header, LayoutHelper.createLinear(-1, -2))
+
+        scroll = ScrollView(self.activity)
+        scroll.setVerticalScrollBarEnabled(False)
+        content = LinearLayout(self.activity)
+        content.setOrientation(LinearLayout.VERTICAL)
+        content.setPadding(_dp(16), _dp(4), _dp(16), _dp(8))
+
+        for index, info in enumerate(self.infos):
+            content.addView(self._build_card(index, info, show_insecure), LayoutHelper.createLinear(-1, -2, 0.0, 0, 0, 0, 10))
+        scroll.addView(content, LayoutHelper.createFrame(-1, -2))
+        root.addView(scroll, LayoutHelper.createLinear(-1, min(len(self.infos) * 96 + 8, 380)))
+
+        line = View(self.activity)
+        line.setBackgroundColor(_alpha(p["text"], 0.08))
+        root.addView(line, LayoutHelper.createLinear(-1, 1))
+        root.addView(self._build_actions(), LayoutHelper.createLinear(-1, -2))
+        self._refresh_all()
+        return root
+
+    def _build_card(self, index, info, show_insecure):
+        LinearLayout = jclass("android.widget.LinearLayout")
+        Gravity = jclass("android.view.Gravity")
+        TruncateAt = jclass("android.text.TextUtils$TruncateAt")
+        LayoutHelper = find_class("org.telegram.ui.Components.LayoutHelper")
+        p = self.p
+
+        card = LinearLayout(self.activity)
+        card.setOrientation(LinearLayout.VERTICAL)
+        card.setPadding(_dp(14), _dp(12), _dp(14), _dp(12))
+
+        top = LinearLayout(self.activity)
+        top.setOrientation(LinearLayout.HORIZONTAL)
+        top.setGravity(Gravity.CENTER_VERTICAL)
+        top.addView(self._text(info["flag"], 24, p["text"]), LayoutHelper.createLinear(-2, -2, 0.0, 0, 0, 10, 0))
+        name = self._text(info["title"], 16, p["text"], bold=True)
+        name.setSingleLine(True)
+        name.setEllipsize(TruncateAt.END)
+        top.addView(name, LayoutHelper.createLinear(0, -2, 1.0, 0, 0, 8, 0))
+        color = _signed(PROTO_COLOR.get(info["scheme"], 0xFF9CA3AF))
+        top.addView(self._pill(PROTO_LABEL.get(info["scheme"], info["scheme"].upper()), color), LayoutHelper.createLinear(-2, -2, 0.0, 0, 0, 6, 0))
+        if show_insecure and info["insecure"]:
+            top.addView(self._pill("\u26A0\uFE0F INSECURE", p["red"]), LayoutHelper.createLinear(-2, -2, 0.0, 0, 0, 6, 0))
+        mark = self._text("", 12, _signed(0xFFFFFFFF), bold=True)
+        mark.setGravity(Gravity.CENTER)
+        top.addView(mark, LayoutHelper.createLinear(22, 22))
+        card.addView(top, LayoutHelper.createLinear(-1, -2, 0.0, 0, 0, 0, 8))
+
+        bottom = LinearLayout(self.activity)
+        bottom.setOrientation(LinearLayout.HORIZONTAL)
+        bottom.setGravity(Gravity.CENTER_VERTICAL)
+        addr = self._text(f"{info['host']}:{info['port']}" if info["port"] else info["host"] or "\u2014", 13, p["hint"], mono=True)
+        addr.setSingleLine(True)
+        addr.setEllipsize(TruncateAt.END)
+        bottom.addView(addr, LayoutHelper.createLinear(0, -2, 1.0, 0, 0, 8, 0))
+        for chip in chips_for(info):
+            bottom.addView(self._pill(chip, p["hint"]), LayoutHelper.createLinear(-2, -2, 0.0, 0, 0, 6, 0))
+        card.addView(bottom, LayoutHelper.createLinear(-1, -2))
+
+        card.setOnClickListener(OnClickListener(lambda v, i=index: self._toggle(i)))
+        self.cards[index] = (card, mark)
+        return card
+
+    def _build_actions(self):
+        LinearLayout = jclass("android.widget.LinearLayout")
+        Gravity = jclass("android.view.Gravity")
+        LayoutHelper = find_class("org.telegram.ui.Components.LayoutHelper")
+        p = self.p
+
+        bar = LinearLayout(self.activity)
+        bar.setOrientation(LinearLayout.HORIZONTAL)
+        bar.setPadding(_dp(8), _dp(6), _dp(8), _dp(10))
+
+        def button(emoji, label, handler):
+            box = LinearLayout(self.activity)
+            box.setOrientation(LinearLayout.VERTICAL)
+            box.setGravity(Gravity.CENTER)
+            box.setPadding(_dp(4), _dp(8), _dp(4), _dp(8))
+            icon = self._text(emoji, 20, p["text"])
+            icon.setGravity(Gravity.CENTER)
+            box.addView(icon, LayoutHelper.createLinear(-2, -2, 0.0, 0, 0, 0, 2))
+            text = self._text(label, 12, p["text"])
+            text.setGravity(Gravity.CENTER)
+            box.addView(text, LayoutHelper.createLinear(-2, -2))
+            box.setOnClickListener(OnClickListener(lambda v: handler()))
+            bar.addView(box, LayoutHelper.createLinear(0, -2, 1.0))
+            return text
+
+        self.copy_label = button("\U0001F4CB", "Copy", self._act_copy)
+        button("\u2139\uFE0F", "Info", self._act_info)
+        button("\U0001F3AD", "Mask", self._act_mask)
+        button("\u22EF", "More", self._act_more)
+        return bar
+
+    # ---- selection ----
+    def _toggle(self, index):
+        if index in self.selected:
+            self.selected.discard(index)
+        else:
+            self.selected.add(index)
+        self._refresh_all()
+
+    def _refresh_all(self):
+        p = self.p
+        for index, (card, mark) in self.cards.items():
+            if index in self.selected:
+                card.setBackground(self._round(_alpha(p["accent"], 0.14), 16, p["accent"], 2))
+                mark.setText("\u2713")
+                mark.setBackground(self._circle(p["accent"]))
+            else:
+                card.setBackground(self._round(_alpha(p["text"], 0.05), 16, _alpha(p["text"], 0.10), 1))
+                mark.setText("")
+                mark.setBackground(self._circle(0, _alpha(p["text"], 0.30)))
+        if self.copy_label is not None:
+            self.copy_label.setText(f"Copy ({len(self.selected)})" if self.selected else "Copy")
+
+    def _targets(self) -> List[str]:
+        if self.selected:
+            return [self.configs[i] for i in sorted(self.selected)]
+        return list(self.configs)
+
+    def _target_infos(self) -> List[Dict[str, Any]]:
+        if self.selected:
+            return [self.infos[i] for i in sorted(self.selected)]
+        return list(self.infos)
+
+    # ---- actions ----
+    def _flash_copy(self):
+        if self.copy_label is None:
+            return
+        self.copy_label.setText("Copied \u2713")
+        self.copy_label.postDelayed(RunnableProxy(self._refresh_all), 1300)
+
+    def _copy(self, text: str, message: str = None):
+        copy_to_clipboard(text)
+        if message:
+            BulletinHelper.show_success(message)
+        else:
+            BulletinHelper.show_copied_to_clipboard()
+        self._flash_copy()
+
+    def _act_copy(self):
+        self._copy("\n".join(self._targets()))
+
+    def _act_mask(self):
+        self._copy("\n".join(mask_config(c) for c in self._targets()), "Masked copy ready (secrets hidden)")
+
+    def _act_info(self):
+        infos = self._target_infos()
+        blocks = [describe_config(i) for i in infos[:6]]
+        if len(infos) > 6:
+            blocks.append(f"... and {len(infos) - 6} more")
+        builder = AlertDialogBuilder(self.activity)
+        builder.set_title(f"Details \u00B7 {len(infos)}")
+        builder.set_message("\n\n".join(blocks))
+        builder.set_positive_button("Close", lambda bld, w: bld.dismiss())
+        builder.show()
+
+    def _act_more(self):
+        items = [
+            "Select all",
+            "Clear selection",
+            "Copy without duplicates",
+            "Copy renamed (prefix-1, prefix-2\u2026)",
+            "Copy as subscription (base64)",
+        ]
+
+        def on_item(bld, which):
+            bld.dismiss()
+            try:
+                if which == 0:
+                    self.selected = set(range(len(self.configs)))
+                    self._refresh_all()
+                elif which == 1:
+                    self.selected = set()
+                    self._refresh_all()
+                elif which == 2:
+                    unique = dedupe_configs(self._targets())
+                    self._copy("\n".join(unique), f"{len(unique)} unique config(s) copied")
+                elif which == 3:
+                    prefix = str(self.plugin.get_setting("name_prefix", "Vira") or "Vira")
+                    renamed = [rename_config(c, f"{prefix}-{n}") for n, c in enumerate(self._targets(), 1)]
+                    self._copy("\n".join(renamed), f"{len(renamed)} renamed config(s) copied")
+                else:
+                    self._copy(to_subscription(self._targets()), "Subscription text copied")
+            except Exception:
+                log(f"{TAG} more-action failed: {traceback.format_exc()}")
+                BulletinHelper.show_error("Something went wrong, check the log.")
+
+        builder = AlertDialogBuilder(self.activity)
+        builder.set_title("More")
+        builder.set_items(items, on_item)
+        builder.set_negative_button("Cancel", lambda bld, w: bld.dismiss())
+        builder.show()
+
+    # ---- show ----
+    def show(self):
+        try:
+            BottomSheet = find_class("org.telegram.ui.ActionBar.BottomSheet")
+            self.sheet = BottomSheet(self.activity, False)
+            self.sheet.setCustomView(self.build())
+            self.sheet.show()
+            return
+        except Exception:
+            log(f"{TAG} bottom sheet failed, using dialog: {traceback.format_exc()}")
+        self.cards = {}
+        builder = AlertDialogBuilder(self.activity)
+        builder.set_title("V2Ray Toolkit")
+        builder.set_view(self.build())
+        builder.set_negative_button("Close", lambda bld, w: bld.dismiss())
+        builder.show()
+        self.dialog = builder
 
 
 # ----------------------------------- plugin -----------------------------------
 
-class V2RayToolsPlugin(BasePlugin):
+class V2RayToolkitPlugin(BasePlugin):
     def on_plugin_load(self):
         self.add_menu_item(
             MenuItemData(
                 menu_type=MenuItemType.MESSAGE_CONTEXT_MENU,
-                text="ابزار کانفیگ V2Ray",
-                on_click=self.on_v2ray_click,
+                text="V2Ray Toolkit",
+                on_click=self.on_toolkit_click,
                 icon="msg_link",
-                item_id="v2ray_tools_item",
+                item_id="v2ray_toolkit_item",
                 priority=19,
             )
         )
 
-    # ------------------------------ shared utils ------------------------------
+    def create_settings(self) -> List[Any]:
+        items: List[Any] = [Header(text="V2Ray Toolkit")]
+        factories = (
+            lambda: Input(
+                key="name_prefix",
+                text="Rename prefix",
+                default="Vira",
+                subtext="Used by \u201CCopy renamed\u201D, e.g. Vira-1, Vira-2",
+            ),
+            lambda: Switch(
+                key="warn_insecure",
+                text="Show insecure badge",
+                default=True,
+                subtext="Flag configs without TLS or with allowInsecure",
+            ),
+        )
+        for factory in factories:
+            try:
+                items.append(factory())
+            except Exception:
+                log(f"{TAG} settings item failed: {traceback.format_exc()}")
+        items.append(Divider(text=f"V2Ray Toolkit v{__version__}"))
+        return items
 
     def _message_text(self, ctx: Dict[str, Any]) -> str:
         message = ctx.get("message")
@@ -106,70 +628,22 @@ class V2RayToolsPlugin(BasePlugin):
         value = getattr(owner, "message", None) if owner is not None else None
         return str(value).strip() if value else ""
 
-    def _show_list_dialog(self, title: str, items: List[str], on_pick):
-        def show():
-            fragment = get_last_fragment()
-            activity = fragment.getParentActivity() if fragment else None
-            if not activity:
-                BulletinHelper.show_error("پنجره باز نشد، دوباره امتحان کن.")
-                return
-
-            def on_item(bld, which):
-                bld.dismiss()
-                try:
-                    on_pick(which)
-                except Exception:
-                    self.logger.exception("dialog action failed")
-                    BulletinHelper.show_error("خطا در انجام کار، لاگ رو ببین.")
-
-            def on_cancel(bld, which):
-                bld.dismiss()
-
-            builder = AlertDialogBuilder(activity)
-            builder.set_title(title)
-            builder.set_items(items, on_item)
-            builder.set_negative_button("انصراف", on_cancel)
-            builder.show()
-
-        run_on_ui_thread(show)
-
-    def _show_text_dialog(self, title: str, message: str):
-        def show():
-            fragment = get_last_fragment()
-            activity = fragment.getParentActivity() if fragment else None
-            if not activity:
-                return
-
-            def on_ok(bld, which):
-                bld.dismiss()
-
-            builder = AlertDialogBuilder(activity)
-            builder.set_title(title)
-            builder.set_message(message)
-            builder.set_positive_button("باشه", on_ok)
-            builder.show()
-
-        run_on_ui_thread(show)
-
-    # ------------------------------ V2Ray tools ------------------------------
-
-    def on_v2ray_click(self, ctx: Dict[str, Any]):
+    def on_toolkit_click(self, ctx: Dict[str, Any]):
         configs = extract_configs(self._message_text(ctx))
         if not configs:
-            BulletinHelper.show_error("توی این پیام کانفیگی پیدا نشد.")
+            BulletinHelper.show_error("No config found in this message.")
             return
 
-        title = f"{len(configs)} کانفیگ پیدا شد"
-        items = ["کپی کانفیگ تمیز", "نمایش اطلاعات"]
+        def open_sheet():
+            try:
+                fragment = get_last_fragment()
+                activity = fragment.getParentActivity() if fragment else None
+                if not activity:
+                    BulletinHelper.show_error("Could not open the window, try again.")
+                    return
+                ToolkitSheet(self, activity, configs).show()
+            except Exception:
+                log(f"{TAG} open failed: {traceback.format_exc()}")
+                BulletinHelper.show_error("Could not open V2Ray Toolkit.")
 
-        def on_pick(which: int):
-            if which == 0:
-                copy_to_clipboard("\n".join(configs))
-                BulletinHelper.show_copied_to_clipboard()
-            else:
-                blocks = [describe_config(c) for c in configs[:5]]
-                if len(configs) > 5:
-                    blocks.append(f"... و {len(configs) - 5} کانفیگ دیگه")
-                self._show_text_dialog(title, "\n\n".join(blocks))
-
-        self._show_list_dialog(title, items, on_pick)
+        run_on_ui_thread(open_sheet)
