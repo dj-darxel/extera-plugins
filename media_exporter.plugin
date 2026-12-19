@@ -27,7 +27,7 @@ __id__ = "media_exporter"
 __name__ = "Media Exporter"
 __description__ = "Scan a range of a channel or chat and export its videos, voices and files (name, time, format, caption) to a sorted .txt file."
 __author__ = "Vira"
-__version__ = "1.0.0"
+__version__ = "1.0.1"
 __icon__ = "exteraPlugins/1"
 __app_version__ = ">=12.5.1"
 __sdk_version__ = ">=1.4.4.3"
@@ -52,6 +52,27 @@ def _cname(obj: Any) -> str:
         return str(obj.getClass().getSimpleName()).lower()
     except Exception:
         return type(obj).__name__.lower()
+
+
+def _g(obj: Any, name: str, default: Any = None) -> Any:
+    """getattr that never raises (Java field access can fail on odd objects)."""
+    try:
+        value = getattr(obj, name)
+    except Exception:
+        return default
+    return default if value is None else value
+
+
+def _to_list(value: Any) -> List[Any]:
+    if value is None:
+        return []
+    try:
+        return list(value)
+    except Exception:
+        try:
+            return [value.get(i) for i in range(int(value.size()))]
+        except Exception:
+            return []
 
 
 def human_size(size: int) -> str:
@@ -84,38 +105,38 @@ def fmt_date(ts: int) -> str:
 
 def classify_message(msg: Any) -> Optional[Dict[str, Any]]:
     """Return a media item dict for video / voice / audio / file messages, else None."""
-    media = getattr(msg, "media", None)
+    media = _g(msg, "media")
     if media is None or "mediadocument" not in _cname(media):
         return None
-    doc = getattr(media, "document", None)
+    doc = _g(media, "document")
     if doc is None or "documentempty" in _cname(doc):
         return None
 
     file_name, duration, title, performer = "", 0, "", ""
     is_video = is_round = is_voice = is_audio = False
     skip = False
-    for attr in list(getattr(doc, "attributes", None) or []):
+    for attr in _to_list(_g(doc, "attributes")):
         name = _cname(attr)
         if "attributefilename" in name:
-            file_name = str(getattr(attr, "file_name", "") or "")
+            file_name = str(_g(attr, "file_name", "") or "")
         elif "attributevideo" in name:
             is_video = True
-            is_round = bool(getattr(attr, "round_message", False))
-            duration = getattr(attr, "duration", 0) or duration
+            is_round = bool(_g(attr, "round_message", False))
+            duration = _g(attr, "duration", 0) or duration
         elif "attributeaudio" in name:
-            if bool(getattr(attr, "voice", False)):
+            if bool(_g(attr, "voice", False)):
                 is_voice = True
             else:
                 is_audio = True
-            duration = getattr(attr, "duration", 0) or duration
-            title = str(getattr(attr, "title", "") or "")
-            performer = str(getattr(attr, "performer", "") or "")
+            duration = _g(attr, "duration", 0) or duration
+            title = str(_g(attr, "title", "") or "")
+            performer = str(_g(attr, "performer", "") or "")
         elif "attributesticker" in name or "attributeanimated" in name or "attributecustomemoji" in name:
             skip = True
     if skip:
         return None
 
-    mime = str(getattr(doc, "mime_type", "") or "")
+    mime = str(_g(doc, "mime_type", "") or "")
     if is_voice:
         kind = "voice"
     elif is_round:
@@ -127,6 +148,7 @@ def classify_message(msg: Any) -> Optional[Dict[str, Any]]:
     else:
         kind = "file"
 
+    msg_id = int(_g(msg, "id", 0) or 0)
     ext = ""
     if "." in file_name:
         ext = file_name.rsplit(".", 1)[-1].lower()
@@ -138,20 +160,24 @@ def classify_message(msg: Any) -> Optional[Dict[str, Any]]:
         if kind == "audio" and (title or performer):
             file_name = " - ".join(p for p in (performer, title) if p)
         else:
-            file_name = f"{KIND_LABEL[kind].title().replace(' ', '_')}_{getattr(msg, 'id', 0)}"
+            file_name = f"{KIND_LABEL[kind].title().replace(' ', '_')}_{msg_id}"
         if ext and kind not in ("voice",):
             file_name += "." + ext.split(" ")[0]
 
+    try:
+        duration = float(duration or 0)
+    except Exception:
+        duration = 0.0
     return {
-        "id": int(getattr(msg, "id", 0)),
-        "date": int(getattr(msg, "date", 0)),
+        "id": msg_id,
+        "date": int(_g(msg, "date", 0) or 0),
         "kind": kind,
         "name": file_name,
         "ext": ext.upper(),
         "mime": mime,
-        "size": int(getattr(doc, "size", 0) or 0),
+        "size": int(_g(doc, "size", 0) or 0),
         "duration": duration,
-        "caption": str(getattr(msg, "message", "") or "").strip(),
+        "caption": str(_g(msg, "message", "") or "").strip(),
     }
 
 
@@ -235,6 +261,7 @@ class HistoryScanner:
         self.scanned = 0
         self.cancelled = False
         self.finished = False
+        self.first_error = ""
 
     def start(self):
         self._request(self.end_id)
@@ -273,15 +300,21 @@ class HistoryScanner:
                     return
                 self._finish(error=text or "request failed")
                 return
-            messages = list(getattr(response, "messages", None) or [])
+            messages = _to_list(_g(response, "messages"))
             ids = []
             for msg in messages:
-                mid = int(getattr(msg, "id", 0))
+                mid = int(_g(msg, "id", 0) or 0)
                 if mid < self.start_id or (self.end_id and mid >= self.end_id):
                     continue
                 ids.append(mid)
                 self.scanned += 1
-                item = classify_message(msg)
+                try:
+                    item = classify_message(msg)
+                except Exception as exc:
+                    if not self.first_error:
+                        self.first_error = f"{type(exc).__name__}: {str(exc)[:120]}"
+                        log(f"{TAG} classify failed on #{mid}: {traceback.format_exc()}")
+                    continue
                 if item and self._wanted(item["kind"]):
                     self.items.append(item)
             try:
@@ -294,9 +327,9 @@ class HistoryScanner:
                 self._finish(capped=True)
             else:
                 self._request(min(ids))
-        except Exception:
+        except Exception as exc:
             log(f"{TAG} batch failed: {traceback.format_exc()}")
-            self._finish(error="internal error, see log")
+            self._finish(error=f"{type(exc).__name__}: {str(exc)[:140]}")
 
     def _wanted(self, kind: str) -> bool:
         group = "video" if kind in ("video", "round") else kind
@@ -624,6 +657,7 @@ class MediaExporterPlugin(BasePlugin):
         account = info["account"]
         peer = get_messages_controller(account).getInputPeer(info["dialog_id"])
         spinner = {"builder": None, "scanner": None}
+        scanner_ref = {"s": None}
 
         def show_spinner():
             try:
@@ -670,11 +704,16 @@ class MediaExporterPlugin(BasePlugin):
             if error and not items:
                 run_on_ui_thread(lambda: BulletinHelper.show_error(f"Scan failed: {error}"))
                 return
+            if not items and scanner_ref["s"] is not None and scanner_ref["s"].first_error:
+                problem = scanner_ref["s"].first_error
+                run_on_ui_thread(lambda: BulletinHelper.show_error(f"Could not read media: {problem}"))
+                return
             run_on_queue(lambda: self._write_and_send(info, items, scanned, capped, error, sort_mode, range_text, types_text))
 
         run_on_ui_thread(show_spinner)
         scanner = HistoryScanner(account, peer, start_id, end_id, kinds, on_progress, on_done)
         spinner["scanner"] = scanner
+        scanner_ref["s"] = scanner
         scanner.start()
 
     def _write_and_send(self, info, items, scanned, capped, error, sort_mode, range_text, types_text):

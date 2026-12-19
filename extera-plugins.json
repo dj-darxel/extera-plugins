@@ -27,7 +27,7 @@
       "name": "Media Exporter",
       "description": "Scan a range of a channel or chat and export its videos, voices and files (name, time, format, caption) to a sorted .txt file.",
       "author": "Vira",
-      "version": "1.0.0",
+      "version": "1.0.1",
       "icon": "exteraPlugins/1",
       "app_version": ">=12.5.1",
       "sdk_version": ">=1.4.4.3",
@@ -36,9 +36,9 @@
         "chats"
       ],
       "file": "media_exporter.plugin",
-      "sha256": "ca2627326acd60ba82ed412b47b703604896e6c058fb73c8ab23e5536a26912d",
-      "size": 28880,
-      "updated_at": "2026-12-19T04:51:39Z"
+      "sha256": "5f5cc065de2e51dfba64f61ea47464b0c19e7e70949ef05a21427e6adf91a2a8",
+      "size": 30136,
+      "updated_at": "2026-12-19T09:12:55Z"
     }
   ]
 }
