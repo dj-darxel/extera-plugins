@@ -43,9 +43,9 @@
     {
       "id": "config_harvester",
       "name": "Config Harvester",
-      "description": "Collect V2Ray configs from a range of a channel: filter by protocol, remove duplicates, copy or save as a file.",
+      "description": "Pick your channels and groups once, then collect the latest V2Ray configs from all of them in one tap.",
       "author": "Vira",
-      "version": "1.0.0",
+      "version": "2.0.0",
       "icon": "exteraPlugins/1",
       "app_version": ">=12.5.1",
       "sdk_version": ">=1.4.4.3",
@@ -54,9 +54,9 @@
         "chats"
       ],
       "file": "config_harvester.plugin",
-      "sha256": "8f46febca2b11d6f5fe8e3b3eceb32e26bfd2074016a568613da8eb9e701c7f4",
-      "size": 36021,
-      "updated_at": "2026-12-19T22:48:36Z"
+      "sha256": "600d9036cbb4cce4aafe2516af574db538cc2b12bc9d6a17a7dd13e4f4df5b6c",
+      "size": 51348,
+      "updated_at": "2026-12-19T23:00:01Z"
     }
   ]
 }

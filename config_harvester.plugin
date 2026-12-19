@@ -18,7 +18,7 @@ from client_utils import (
     send_request,
 )
 from hook_utils import find_class
-from java import jclass
+from java import dynamic_proxy, jclass
 from org.telegram.messenger import ApplicationLoader, UserConfig
 from org.telegram.tgnet import TLRPC
 from ui.alert import AlertDialogBuilder
@@ -27,9 +27,9 @@ from ui.settings import Divider, Header
 
 __id__ = "config_harvester"
 __name__ = "Config Harvester"
-__description__ = "Collect V2Ray configs from a range of a channel: filter by protocol, remove duplicates, copy or save as a file."
+__description__ = "Pick your channels and groups once, then collect the latest V2Ray configs from all of them in one tap."
 __author__ = "Vira"
-__version__ = "1.0.0"
+__version__ = "2.0.0"
 __icon__ = "exteraPlugins/1"
 __app_version__ = ">=12.5.1"
 __sdk_version__ = ">=1.4.4.3"
@@ -37,14 +37,18 @@ __category__ = ["tools", "chats"]
 
 TAG = "[ConfigHarvester]"
 BATCH = 100
-MAX_SCAN = 50000
 CLIPBOARD_LIMIT = 300_000
+SHOWN_SOURCES = 6
+PICKER_ROWS = 80
 
-RANGE_CHIPS = [("end", "To the end"), (100, "Next 100"), (500, "Next 500"), (1000, "Next 1000"), (5000, "Next 5000"), ("custom", "Custom\u2026")]
+PER_SOURCE_CHIPS = [(50, "50"), (100, "100"), (300, "300"), (500, "500"), (1000, "1000"), (3000, "3000")]
+AGE_CHIPS = [(0, "Any"), (1, "1 day"), (3, "3 days"), (7, "7 days"), (30, "30 days")]
+KEEP_CHIPS = [(0, "All"), (50, "Latest 50"), (100, "Latest 100"), (300, "Latest 300"), (1000, "Latest 1000")]
 PROTO_CHIPS = [("vless", "VLESS"), ("vmess", "VMess"), ("trojan", "Trojan"), ("ss", "SS"), ("other", "Other")]
 OPTION_CHIPS = [("dedupe", "Remove duplicates"), ("skip_insecure", "Skip insecure")]
 ORDER_CHIPS = [(1, "Newest first"), (0, "Oldest first")]
 FORMAT_CHIPS = [(0, "Plain list"), (1, "Base64 subscription")]
+FILTER_CHIPS = [("all", "All"), ("channel", "Channels"), ("group", "Groups")]
 
 
 CONFIG_RE = re.compile(
@@ -300,19 +304,16 @@ def dedupe_key(cfg: str) -> str:
     return cfg.split("#", 1)[0]
 
 
-def process_configs(raw: List[Dict[str, Any]], protos, dedupe: bool, skip_insecure: bool, newest_first: bool):
-    stats = {"found": len(raw), "filtered": 0, "insecure": 0, "dup": 0}
-    if newest_first:
-        ordered = sorted(raw, key=lambda i: (-i["date"], -i["id"], i["n"]))
-    else:
-        ordered = sorted(raw, key=lambda i: (i["date"], i["id"], i["n"]))
-    out: List[str] = []
-    counts: Dict[str, int] = {}
+def process_configs(raw: List[Dict[str, Any]], protos, dedupe: bool, skip_insecure: bool,
+                    newest_first: bool, keep: int = 0):
+    """Filter, de-duplicate and (optionally) keep only the newest `keep` configs."""
+    stats = {"found": len(raw), "filtered": 0, "insecure": 0, "dup": 0, "cut": 0}
+    ordered = sorted(raw, key=lambda i: (-i["date"], -i["id"], i["n"]))  # always newest first
+    kept: List[Dict[str, Any]] = []
     seen = set()
     for item in ordered:
         cfg = item["cfg"]
-        scheme = cfg.split("://", 1)[0].lower()
-        group = proto_group(scheme)
+        group = proto_group(cfg.split("://", 1)[0].lower())
         if group not in protos:
             stats["filtered"] += 1
             continue
@@ -325,38 +326,105 @@ def process_configs(raw: List[Dict[str, Any]], protos, dedupe: bool, skip_insecu
                 stats["dup"] += 1
                 continue
             seen.add(key)
-        out.append(cfg)
+        if keep and len(kept) >= keep:
+            stats["cut"] += 1
+            continue
+        kept.append(item)
+    if not newest_first:
+        kept.sort(key=lambda i: (i["date"], i["id"], i["n"]))
+    counts: Dict[str, int] = {}
+    for item in kept:
+        group = proto_group(item["cfg"].split("://", 1)[0].lower())
         counts[group] = counts.get(group, 0) + 1
-    return out, stats, counts
+    return [i["cfg"] for i in kept], stats, counts
 
 
 def render_output(configs: List[str], fmt: int) -> str:
-    plain = "\n".join(configs) + ("\n" if configs else "")
-    return to_subscription(configs) + "\n" if fmt == 1 and configs else plain
+    if fmt == 1 and configs:
+        return to_subscription(configs) + "\n"
+    return "\n".join(configs) + ("\n" if configs else "")
 
 
-def summary_line(n: int, stats: Dict[str, int], counts: Dict[str, int]) -> str:
+def summary_line(n: int, stats: Dict[str, int], counts: Dict[str, int], sources: int = 0) -> str:
     label = {"vless": "VLESS", "vmess": "VMess", "trojan": "Trojan", "ss": "SS", "other": "other"}
     parts = ", ".join(f"{counts[k]} {label[k]}" for k in ("vless", "vmess", "trojan", "ss", "other") if k in counts)
     extra = []
-    if stats["dup"]:
+    if stats.get("dup"):
         extra.append(f"{stats['dup']} duplicates removed")
-    if stats["insecure"]:
+    if stats.get("insecure"):
         extra.append(f"{stats['insecure']} insecure skipped")
-    text = f"{n} configs" + (f" ({parts})" if parts else "")
+    if stats.get("cut"):
+        extra.append(f"{stats['cut']} older left out")
+    text = f"{n} configs" + (f" from {sources} source{'s' if sources != 1 else ''}" if sources else "") + (f" ({parts})" if parts else "")
     return text + (" \u00B7 " + ", ".join(extra) if extra else "")
+
+
+# ------------------------------- sources (channels / groups) -------------------------------
+
+def _long(value: int):
+    try:
+        return jclass("java.lang.Long")(int(value))
+    except Exception:
+        return int(value)
+
+
+def get_chat(mc, did: int):
+    try:
+        return mc.getChat(_long(-int(did)))
+    except Exception:
+        try:
+            return mc.getChat(-int(did))
+        except Exception:
+            return None
+
+
+def describe_source(chat) -> Dict[str, Any]:
+    broadcast = bool(_g(chat, "broadcast", False))
+    megagroup = bool(_g(chat, "megagroup", False))
+    kind = "channel" if broadcast else "group"
+    label = "Channel" if broadcast else ("Supergroup" if megagroup else "Group")
+    username = str(_g(chat, "username", "") or "")
+    members = int(_g(chat, "participants_count", 0) or 0)
+    sub = [label]
+    if username:
+        sub.append("@" + username)
+    if members:
+        sub.append(f"{members / 1000:.1f}K" if members >= 1000 else str(members))
+    return {"title": str(_g(chat, "title", "") or ""), "kind": kind, "label": label, "sub": " \u00B7 ".join(sub)}
+
+
+def load_sources(mc) -> List[Dict[str, Any]]:
+    """All channels / groups from the chat list (newest dialogs first)."""
+    out: List[Dict[str, Any]] = []
+    dialogs = mc.getAllDialogs()
+    for i in range(int(dialogs.size())):
+        try:
+            did = int(dialogs.get(i).id)
+            if did >= 0:
+                continue  # users, bots
+            chat = get_chat(mc, did)
+            if chat is None or bool(_g(chat, "left", False)) or bool(_g(chat, "deactivated", False)):
+                continue
+            info = describe_source(chat)
+            if not info["title"]:
+                continue
+            info["id"] = did
+            out.append(info)
+        except Exception:
+            continue
+    return out
 
 
 # ------------------------------- history scanner -------------------------------
 
-class ConfigScanner:
-    """Pages backwards (newest -> oldest) between start_id and end_id and collects configs from message text."""
+class LatestScanner:
+    """Reads the latest `max_messages` messages of one chat (newest -> oldest) and collects configs."""
 
-    def __init__(self, account, peer, start_id, end_id, on_progress, on_done):
+    def __init__(self, account, peer, max_messages, min_date, on_progress, on_done):
         self.account = account
         self.peer = peer
-        self.start_id = int(start_id)
-        self.end_id = int(end_id)  # exclusive upper bound, 0 = newest
+        self.max_messages = int(max_messages)
+        self.min_date = int(min_date)
         self.on_progress = on_progress
         self.on_done = on_done
         self.items: List[Dict[str, Any]] = []
@@ -366,16 +434,16 @@ class ConfigScanner:
         self.first_error = ""
 
     def start(self):
-        self._request(self.end_id)
+        self._request(0)
 
     def cancel(self):
         self.cancelled = True
 
-    def _finish(self, error=None, capped=False):
+    def _finish(self, error=None):
         if self.finished:
             return
         self.finished = True
-        self.on_done(self.items, self.scanned, error, capped, self.cancelled)
+        self.on_done(self.items, self.scanned, error, self.cancelled)
 
     def _request(self, offset_id: int):
         if self.cancelled:
@@ -388,7 +456,7 @@ class ConfigScanner:
         req.add_offset = 0
         req.limit = BATCH
         req.max_id = 0
-        req.min_id = max(self.start_id - 1, 0)
+        req.min_id = 0
         req.hash = 0
         send_request(req, lambda response, error, o=offset_id: self._on_batch(o, response, error), account=self.account)
 
@@ -404,17 +472,23 @@ class ConfigScanner:
                 return
             messages = _to_list(_g(response, "messages"))
             ids = []
+            stop = False
             for msg in messages:
                 mid = int(_g(msg, "id", 0) or 0)
-                if mid < self.start_id or (self.end_id and mid >= self.end_id):
+                if mid:
+                    ids.append(mid)
+                date = int(_g(msg, "date", 0) or 0)
+                if self.min_date and date and date < self.min_date:
+                    stop = True
                     continue
-                ids.append(mid)
+                if self.scanned >= self.max_messages:
+                    stop = True
+                    break
                 self.scanned += 1
                 try:
                     text = str(_g(msg, "message", "") or "")
                     if "://" not in text:
                         continue
-                    date = int(_g(msg, "date", 0) or 0)
                     for n, cfg in enumerate(extract_configs(text)):
                         self.items.append({"cfg": cfg, "id": mid, "date": date, "n": n})
                 except Exception as exc:
@@ -425,10 +499,8 @@ class ConfigScanner:
                 self.on_progress(self.scanned, len(self.items))
             except Exception:
                 pass
-            if not messages or not ids or len(messages) < BATCH or min(ids) <= self.start_id:
+            if stop or not messages or not ids or len(messages) < BATCH or self.scanned >= self.max_messages:
                 self._finish()
-            elif self.scanned >= MAX_SCAN:
-                self._finish(capped=True)
             else:
                 self._request(min(ids))
         except Exception as exc:
@@ -466,23 +538,37 @@ def _theme(name: str, fallback: int) -> int:
         return _signed(fallback)
 
 
-class HarvestSheet:
-    def __init__(self, plugin, activity, info: Dict[str, Any]):
-        self.plugin = plugin
+class _TextWatcher(dynamic_proxy(jclass("android.text.TextWatcher"))):
+    def __init__(self, on_change):
+        super().__init__()
+        self.on_change = on_change
+
+    def beforeTextChanged(self, s, start, count, after):
+        pass
+
+    def onTextChanged(self, s, start, before, count):
+        try:
+            self.on_change(str(s))
+        except Exception:
+            log(f"{TAG} {traceback.format_exc()}")
+
+    def afterTextChanged(self, s):
+        pass
+
+
+class Kit:
+    """Small view factory shared by the hub sheet and the source picker."""
+
+    def __init__(self, activity):
         self.activity = activity
-        self.info = info
-        self.range_choice: Any = "end"
-        self.custom_count = 0
-        stored = str(plugin.get_setting("h_protos", "vless,vmess,trojan,ss,other") or "")
-        self.protos = {p for p in stored.split(",") if p in {k for k, _ in PROTO_CHIPS}} or {k for k, _ in PROTO_CHIPS}
-        self.dedupe = bool(plugin.get_setting("h_dedupe", True))
-        self.skip_insecure = bool(plugin.get_setting("h_skip_insecure", False))
-        self.newest_first = 1 if plugin.get_setting("h_newest", 1) else 0
-        self.fmt = 1 if plugin.get_setting("h_fmt", 0) == 1 else 0
-        self.sheet = None
-        self.dialog = None
+        text = _theme("key_dialogTextBlack", 0xFFFFFFFF)
+        self.p = {
+            "text": text,
+            "hint": _theme("key_dialogTextHint", 0xFF8A9099),
+            "accent": _theme("key_featuredStickers_addButton", 0xFF3390EC),
+            "red": _theme("key_text_RedBold", 0xFFFF5A5F),
+        }
         self.chips: List[Any] = []
-        self.p: Dict[str, int] = {}
 
     def _round(self, fill, radius, stroke=None, stroke_w=1):
         GradientDrawable = jclass("android.graphics.drawable.GradientDrawable")
@@ -491,6 +577,15 @@ class HarvestSheet:
         drawable.setColor(fill)
         if stroke is not None:
             drawable.setStroke(_dp(stroke_w), stroke)
+        return drawable
+
+    def _circle(self, fill, stroke=None):
+        GradientDrawable = jclass("android.graphics.drawable.GradientDrawable")
+        drawable = GradientDrawable()
+        drawable.setShape(GradientDrawable.OVAL)
+        drawable.setColor(fill)
+        if stroke is not None:
+            drawable.setStroke(_dp(2), stroke)
         return drawable
 
     def _text(self, text, size, color, bold=False):
@@ -506,7 +601,7 @@ class HarvestSheet:
 
     def _section(self, title):
         label = self._text(title.upper(), 12, _alpha(self.p["text"], 0.55), bold=True)
-        label.setPadding(_dp(4), _dp(10), _dp(4), _dp(6))
+        label.setPadding(_dp(4), _dp(12), _dp(4), _dp(6))
         return label
 
     def _chip_grid(self, options, per_row, is_on, on_tap):
@@ -530,7 +625,7 @@ class HarvestSheet:
             self.chips.append((chip, key, label, is_on))
         return grid
 
-    def _refresh(self):
+    def _paint_chips(self):
         p = self.p
         for chip, key, label, is_on in self.chips:
             if is_on(key):
@@ -539,14 +634,187 @@ class HarvestSheet:
             else:
                 chip.setBackground(self._round(_alpha(p["text"], 0.06), 14, _alpha(p["text"], 0.10), 1))
                 chip.setTextColor(p["text"])
-            if key == "custom":
-                chip.setText(f"Next {self.custom_count}" if self.custom_count else label)
 
-    def _tap_range(self, key):
-        if key == "custom":
-            self._ask_custom()
-            return
-        self.range_choice = key
+    def _pill(self, text, color):
+        view = self._text(text, 11, color, bold=True)
+        view.setPadding(_dp(8), _dp(3), _dp(8), _dp(3))
+        view.setBackground(self._round(_alpha(color, 0.16), 12))
+        return view
+
+
+class SourcePicker(Kit):
+    """Dialog: choose which channels / groups to harvest from (search + filter)."""
+
+    def __init__(self, activity, all_sources: List[Dict[str, Any]], selected: List[List[Any]], on_done):
+        super().__init__(activity)
+        self.all_sources = all_sources
+        self.selected: Dict[int, str] = {int(d): t for d, t in selected}
+        self.on_done = on_done
+        self.kind_filter = "all"
+        self.query = ""
+        self.list_box = None
+        self.counter = None
+        self.builder = None
+
+    def _visible(self) -> List[Dict[str, Any]]:
+        q = self.query.strip().lower()
+        return [s for s in self.all_sources
+                if (self.kind_filter == "all" or s["kind"] == self.kind_filter)
+                and (not q or q in s["title"].lower() or q in s["sub"].lower())]
+
+    def _tap_filter(self, key):
+        self.kind_filter = key
+        self._paint_chips()
+        self._render()
+
+    def _toggle(self, source):
+        did = source["id"]
+        if did in self.selected:
+            del self.selected[did]
+        else:
+            self.selected[did] = source["title"]
+        self._render()
+
+    def _bulk(self, select: bool):
+        for s in self._visible()[:PICKER_ROWS]:
+            if select:
+                self.selected[s["id"]] = s["title"]
+            else:
+                self.selected.pop(s["id"], None)
+        self._render()
+
+    def _render(self):
+        LinearLayout = jclass("android.widget.LinearLayout")
+        Gravity = jclass("android.view.Gravity")
+        TruncateAt = jclass("android.text.TextUtils$TruncateAt")
+        LayoutHelper = find_class("org.telegram.ui.Components.LayoutHelper")
+        p = self.p
+        self.list_box.removeAllViews()
+        rows = self._visible()
+        for source in rows[:PICKER_ROWS]:
+            on = source["id"] in self.selected
+            row = LinearLayout(self.activity)
+            row.setOrientation(LinearLayout.HORIZONTAL)
+            row.setGravity(Gravity.CENTER_VERTICAL)
+            row.setPadding(_dp(12), _dp(10), _dp(12), _dp(10))
+            row.setBackground(self._round(_alpha(p["accent"], 0.14) if on else _alpha(p["text"], 0.05), 14,
+                                          p["accent"] if on else _alpha(p["text"], 0.10), 2 if on else 1))
+            mark = self._text("\u2713" if on else "", 12, _signed(0xFFFFFFFF), bold=True)
+            mark.setGravity(Gravity.CENTER)
+            mark.setBackground(self._circle(p["accent"]) if on else self._circle(0, _alpha(p["text"], 0.30)))
+            row.addView(mark, LayoutHelper.createLinear(22, 22, 0.0, 0, 0, 12, 0))
+            col = LinearLayout(self.activity)
+            col.setOrientation(LinearLayout.VERTICAL)
+            title = self._text(source["title"], 15, p["text"], bold=True)
+            title.setSingleLine(True)
+            title.setEllipsize(TruncateAt.END)
+            sub = self._text(source["sub"], 12, p["hint"])
+            sub.setSingleLine(True)
+            col.addView(title, LayoutHelper.createLinear(-1, -2))
+            col.addView(sub, LayoutHelper.createLinear(-1, -2))
+            row.addView(col, LayoutHelper.createLinear(0, -2, 1.0))
+            row.setOnClickListener(OnClickListener(lambda v, s=source: self._toggle(s)))
+            self.list_box.addView(row, LayoutHelper.createLinear(-1, -2, 0.0, 0, 0, 0, 8))
+        if not rows:
+            self.list_box.addView(self._text("No channels or groups match.", 14, p["hint"]), LayoutHelper.createLinear(-1, -2, 0.0, 4, 12, 4, 12))
+        elif len(rows) > PICKER_ROWS:
+            self.list_box.addView(self._text(f"Showing {PICKER_ROWS} of {len(rows)} \u2014 type in the search box to narrow it down.", 12, p["hint"]),
+                                  LayoutHelper.createLinear(-1, -2, 0.0, 4, 4, 4, 4))
+        if self.counter is not None:
+            self.counter.setText(f"{len(self.selected)} selected")
+
+    def build(self):
+        LinearLayout = jclass("android.widget.LinearLayout")
+        ScrollView = jclass("android.widget.ScrollView")
+        EditText = jclass("android.widget.EditText")
+        LayoutHelper = find_class("org.telegram.ui.Components.LayoutHelper")
+        p = self.p
+        root = LinearLayout(self.activity)
+        root.setOrientation(LinearLayout.VERTICAL)
+        root.setPadding(_dp(16), _dp(4), _dp(16), _dp(0))
+
+        search = EditText(self.activity)
+        search.setSingleLine(True)
+        search.setHint("Search your channels and groups")
+        search.setTextColor(p["text"])
+        search.setHintTextColor(_alpha(p["text"], 0.4))
+        search.setTextSize(1, 15.0)
+        search.setPadding(_dp(14), _dp(10), _dp(14), _dp(10))
+        search.setBackground(self._round(_alpha(p["text"], 0.06), 14, _alpha(p["text"], 0.10), 1))
+        search.addTextChangedListener(_TextWatcher(self._on_query))
+        root.addView(search, LayoutHelper.createLinear(-1, -2, 0.0, 0, 0, 0, 8))
+
+        root.addView(self._chip_grid(FILTER_CHIPS, 3, lambda k: self.kind_filter == k, self._tap_filter))
+
+        bar = LinearLayout(self.activity)
+        bar.setOrientation(LinearLayout.HORIZONTAL)
+        self.counter = self._text("0 selected", 13, p["hint"], bold=True)
+        bar.addView(self.counter, LayoutHelper.createLinear(0, -2, 1.0))
+        all_btn = self._text("Select shown", 13, p["accent"], bold=True)
+        all_btn.setPadding(_dp(8), _dp(4), _dp(8), _dp(4))
+        all_btn.setOnClickListener(OnClickListener(lambda v: self._bulk(True)))
+        none_btn = self._text("Clear shown", 13, p["accent"], bold=True)
+        none_btn.setPadding(_dp(8), _dp(4), _dp(8), _dp(4))
+        none_btn.setOnClickListener(OnClickListener(lambda v: self._bulk(False)))
+        bar.addView(all_btn, LayoutHelper.createLinear(-2, -2))
+        bar.addView(none_btn, LayoutHelper.createLinear(-2, -2))
+        root.addView(bar, LayoutHelper.createLinear(-1, -2, 0.0, 0, 2, 0, 6))
+
+        scroll = ScrollView(self.activity)
+        scroll.setVerticalScrollBarEnabled(False)
+        self.list_box = LinearLayout(self.activity)
+        self.list_box.setOrientation(LinearLayout.VERTICAL)
+        scroll.addView(self.list_box, LayoutHelper.createFrame(-1, -2))
+        root.addView(scroll, LayoutHelper.createLinear(-1, 300))
+        self._paint_chips()
+        self._render()
+        return root
+
+    def _on_query(self, text):
+        self.query = text
+        self._render()
+
+    def show(self):
+        view = self.build()
+        builder = AlertDialogBuilder(self.activity)
+        builder.set_title("Choose sources")
+        builder.set_view(view)
+
+        def on_ok(bld, which):
+            bld.dismiss()
+            self.on_done([[did, title] for did, title in self.selected.items()])
+
+        builder.set_positive_button("Done", on_ok)
+        builder.set_negative_button("Cancel", lambda bld, w: bld.dismiss())
+        builder.show()
+        self.builder = builder
+
+
+class HubSheet(Kit):
+    """Main screen: sources + options + Copy / Save."""
+
+    def __init__(self, plugin, activity):
+        super().__init__(activity)
+        self.plugin = plugin
+        get = plugin.get_setting
+        self.sources: List[List[Any]] = plugin.load_sources_setting()
+        self.per_source = int(get("h_per_source", 300) or 300)
+        self.max_age = int(get("h_age", 0) or 0)
+        self.keep = int(get("h_keep", 0) or 0)
+        stored = str(get("h_protos", "vless,vmess,trojan,ss,other") or "")
+        self.protos = {x for x in stored.split(",") if x in {k for k, _ in PROTO_CHIPS}} or {k for k, _ in PROTO_CHIPS}
+        self.dedupe = bool(get("h_dedupe", True))
+        self.skip_insecure = bool(get("h_skip_insecure", False))
+        self.newest_first = 1 if get("h_newest", 1) else 0
+        self.fmt = 1 if get("h_fmt", 0) == 1 else 0
+        self.sheet = None
+        self.dialog = None
+        self.src_box = None
+        self.subtitle = None
+
+    # ---- taps ----
+    def _set(self, name, value):
+        setattr(self, name, value)
         self._refresh()
 
     def _tap_proto(self, key):
@@ -563,51 +831,78 @@ class HarvestSheet:
             self.skip_insecure = not self.skip_insecure
         self._refresh()
 
-    def _tap_order(self, key):
-        self.newest_first = int(key)
+    def _refresh(self):
+        self._paint_chips()
+        if self.subtitle is not None:
+            n = len(self.sources)
+            self.subtitle.setText(f"{n} source{'s' if n != 1 else ''} \u00B7 latest {self.per_source} messages each" if n else "No sources yet")
+
+    # ---- sources list ----
+    def _save_sources(self):
+        self.plugin.save_sources_setting(self.sources)
+        self._render_sources()
         self._refresh()
 
-    def _tap_format(self, key):
-        self.fmt = int(key)
-        self._refresh()
+    def _remove(self, did):
+        self.sources = [s for s in self.sources if s[0] != did]
+        self._save_sources()
 
-    def _ask_custom(self):
-        EditText = jclass("android.widget.EditText")
-        edit = EditText(self.activity)
-        edit.setInputType(2)
-        edit.setSingleLine(True)
-        edit.setHint("How many messages?")
-        edit.setTextColor(self.p["text"])
-        edit.setHintTextColor(_alpha(self.p["text"], 0.4))
-        edit.setPadding(_dp(20), _dp(12), _dp(20), _dp(12))
+    def _render_sources(self):
+        LinearLayout = jclass("android.widget.LinearLayout")
+        Gravity = jclass("android.view.Gravity")
+        TruncateAt = jclass("android.text.TextUtils$TruncateAt")
+        LayoutHelper = find_class("org.telegram.ui.Components.LayoutHelper")
+        p = self.p
+        self.src_box.removeAllViews()
+        if not self.sources:
+            hint = self._text("Tap \u201CChoose sources\u201D and pick the channels and groups you want to collect configs from.", 13, p["hint"])
+            hint.setPadding(_dp(4), _dp(2), _dp(4), _dp(8))
+            self.src_box.addView(hint, LayoutHelper.createLinear(-1, -2))
+        for did, title in self.sources[:SHOWN_SOURCES]:
+            row = LinearLayout(self.activity)
+            row.setOrientation(LinearLayout.HORIZONTAL)
+            row.setGravity(Gravity.CENTER_VERTICAL)
+            row.setPadding(_dp(14), _dp(10), _dp(8), _dp(10))
+            row.setBackground(self._round(_alpha(p["text"], 0.05), 14, _alpha(p["text"], 0.10), 1))
+            name = self._text(title, 15, p["text"], bold=True)
+            name.setSingleLine(True)
+            name.setEllipsize(TruncateAt.END)
+            row.addView(name, LayoutHelper.createLinear(0, -2, 1.0))
+            close = self._text("\u2715", 15, p["hint"], bold=True)
+            close.setPadding(_dp(12), _dp(2), _dp(12), _dp(2))
+            close.setOnClickListener(OnClickListener(lambda v, d=did: self._remove(d)))
+            row.addView(close, LayoutHelper.createLinear(-2, -2))
+            self.src_box.addView(row, LayoutHelper.createLinear(-1, -2, 0.0, 0, 0, 0, 8))
+        if len(self.sources) > SHOWN_SOURCES:
+            more = self._text(f"+ {len(self.sources) - SHOWN_SOURCES} more selected", 13, p["hint"], bold=True)
+            more.setPadding(_dp(4), _dp(0), _dp(4), _dp(6))
+            self.src_box.addView(more, LayoutHelper.createLinear(-1, -2))
 
-        def on_ok(bld, which):
-            digits = re.sub(r"\D", "", str(edit.getText()))
-            bld.dismiss()
-            if digits and int(digits) > 0:
-                self.custom_count = min(int(digits), 1000000)
-                self.range_choice = "custom"
-                self._refresh()
+    def _choose(self):
+        try:
+            mc = get_messages_controller(int(UserConfig.selectedAccount))
+            all_sources = load_sources(mc)
+        except Exception:
+            log(f"{TAG} loading chats failed: {traceback.format_exc()}")
+            BulletinHelper.show_error("Could not read your chat list.")
+            return
+        if not all_sources:
+            BulletinHelper.show_info("No channels or groups found in your chat list.")
+            return
 
-        builder = AlertDialogBuilder(self.activity)
-        builder.set_title("Number of messages")
-        builder.set_view(edit)
-        builder.set_positive_button("OK", on_ok)
-        builder.set_negative_button("Cancel", lambda bld, w: bld.dismiss())
-        builder.show()
+        def done(selected):
+            self.sources = selected
+            self._save_sources()
 
+        SourcePicker(self.activity, all_sources, self.sources, done).show()
+
+    # ---- build ----
     def build(self):
         LinearLayout = jclass("android.widget.LinearLayout")
         ScrollView = jclass("android.widget.ScrollView")
         Gravity = jclass("android.view.Gravity")
         LayoutHelper = find_class("org.telegram.ui.Components.LayoutHelper")
         self.chips = []
-        text = _theme("key_dialogTextBlack", 0xFFFFFFFF)
-        self.p = {
-            "text": text,
-            "hint": _theme("key_dialogTextHint", 0xFF8A9099),
-            "accent": _theme("key_featuredStickers_addButton", 0xFF3390EC),
-        }
         p = self.p
 
         root = LinearLayout(self.activity)
@@ -617,9 +912,8 @@ class HarvestSheet:
         header.setOrientation(LinearLayout.VERTICAL)
         header.setPadding(_dp(20), _dp(14), _dp(20), _dp(6))
         header.addView(self._text("Config Harvester", 24, p["text"], bold=True), LayoutHelper.createLinear(-2, -2, 0.0, 0, 0, 0, 4))
-        sub = self._text(f"{self.info['title']} \u00B7 from message #{self.info['start_id']}", 14, p["hint"])
-        sub.setSingleLine(True)
-        header.addView(sub, LayoutHelper.createLinear(-1, -2))
+        self.subtitle = self._text("", 14, p["hint"])
+        header.addView(self.subtitle, LayoutHelper.createLinear(-1, -2))
         root.addView(header, LayoutHelper.createLinear(-1, -2))
 
         scroll = ScrollView(self.activity)
@@ -627,18 +921,34 @@ class HarvestSheet:
         content = LinearLayout(self.activity)
         content.setOrientation(LinearLayout.VERTICAL)
         content.setPadding(_dp(16), _dp(0), _dp(8), _dp(8))
-        content.addView(self._section("Range"))
-        content.addView(self._chip_grid(RANGE_CHIPS, 3, lambda k: self.range_choice == k, self._tap_range))
+
+        content.addView(self._section("Sources"))
+        self.src_box = LinearLayout(self.activity)
+        self.src_box.setOrientation(LinearLayout.VERTICAL)
+        content.addView(self.src_box, LayoutHelper.createLinear(-1, -2, 0.0, 0, 0, 8, 0))
+        choose = self._text("\uFF0B  Choose sources", 14, p["accent"], bold=True)
+        choose.setGravity(Gravity.CENTER)
+        choose.setPadding(_dp(12), _dp(12), _dp(12), _dp(12))
+        choose.setBackground(self._round(_alpha(p["accent"], 0.12), 14, p["accent"], 1))
+        choose.setOnClickListener(OnClickListener(lambda v: self._choose()))
+        content.addView(choose, LayoutHelper.createLinear(-1, -2, 0.0, 0, 0, 8, 0))
+
+        content.addView(self._section("Messages to read per source"))
+        content.addView(self._chip_grid(PER_SOURCE_CHIPS, 3, lambda k: self.per_source == k, lambda k: self._set("per_source", k)))
+        content.addView(self._section("Not older than"))
+        content.addView(self._chip_grid(AGE_CHIPS, 3, lambda k: self.max_age == k, lambda k: self._set("max_age", k)))
         content.addView(self._section("Protocols"))
         content.addView(self._chip_grid(PROTO_CHIPS, 3, lambda k: k in self.protos, self._tap_proto))
         content.addView(self._section("Options"))
         content.addView(self._chip_grid(OPTION_CHIPS, 2, lambda k: self.dedupe if k == "dedupe" else self.skip_insecure, self._tap_option))
+        content.addView(self._section("Keep"))
+        content.addView(self._chip_grid(KEEP_CHIPS, 3, lambda k: self.keep == k, lambda k: self._set("keep", k)))
         content.addView(self._section("Order"))
-        content.addView(self._chip_grid(ORDER_CHIPS, 2, lambda k: self.newest_first == k, self._tap_order))
+        content.addView(self._chip_grid(ORDER_CHIPS, 2, lambda k: self.newest_first == k, lambda k: self._set("newest_first", k)))
         content.addView(self._section("Output format"))
-        content.addView(self._chip_grid(FORMAT_CHIPS, 2, lambda k: self.fmt == k, self._tap_format))
+        content.addView(self._chip_grid(FORMAT_CHIPS, 2, lambda k: self.fmt == k, lambda k: self._set("fmt", k)))
         scroll.addView(content, LayoutHelper.createFrame(-1, -2))
-        root.addView(scroll, LayoutHelper.createLinear(-1, 330))
+        root.addView(scroll, LayoutHelper.createLinear(-1, 380))
 
         buttons = LinearLayout(self.activity)
         buttons.setOrientation(LinearLayout.HORIZONTAL)
@@ -655,6 +965,8 @@ class HarvestSheet:
         buttons.addView(copy_btn, LayoutHelper.createLinear(0, -2, 1.0, 0, 0, 8, 0))
         buttons.addView(file_btn, LayoutHelper.createLinear(0, -2, 1.0, 8, 0, 0, 0))
         root.addView(buttons, LayoutHelper.createLinear(-1, -2, 0.0, 16, 10, 16, 16))
+
+        self._render_sources()
         self._refresh()
         return root
 
@@ -667,6 +979,7 @@ class HarvestSheet:
             return
         except Exception:
             log(f"{TAG} bottom sheet failed, using dialog: {traceback.format_exc()}")
+        self.chips = []
         builder = AlertDialogBuilder(self.activity)
         builder.set_title("Config Harvester")
         builder.set_view(self.build())
@@ -684,23 +997,26 @@ class HarvestSheet:
             pass
 
     def _start(self, action: str):
-        start_id = self.info["start_id"]
-        if self.range_choice == "end":
-            end_id, range_text = 0, f"from #{start_id} to the end"
-        else:
-            count = self.custom_count if self.range_choice == "custom" else int(self.range_choice)
-            end_id, range_text = start_id + count, f"{count} messages from #{start_id}"
+        if not self.sources:
+            BulletinHelper.show_error("Choose at least one channel or group first.")
+            return
         opts = {
             "protos": set(self.protos), "dedupe": self.dedupe, "skip_insecure": self.skip_insecure,
-            "newest_first": bool(self.newest_first), "fmt": self.fmt, "action": action, "range": range_text,
+            "newest_first": bool(self.newest_first), "fmt": self.fmt, "keep": self.keep,
+            "per_source": self.per_source, "max_age": self.max_age, "action": action,
         }
-        self.plugin.set_setting("h_protos", ",".join(sorted(self.protos)))
-        self.plugin.set_setting("h_dedupe", self.dedupe)
-        self.plugin.set_setting("h_skip_insecure", self.skip_insecure)
-        self.plugin.set_setting("h_newest", self.newest_first)
-        self.plugin.set_setting("h_fmt", self.fmt)
+        set_ = self.plugin.set_setting
+        set_("h_per_source", self.per_source)
+        set_("h_age", self.max_age)
+        set_("h_keep", self.keep)
+        set_("h_protos", ",".join(sorted(self.protos)))
+        set_("h_dedupe", self.dedupe)
+        set_("h_skip_insecure", self.skip_insecure)
+        set_("h_newest", self.newest_first)
+        set_("h_fmt", self.fmt)
+        sources = [list(s) for s in self.sources]
         self._close()
-        self.plugin.run_harvest(self.info, start_id, end_id, opts)
+        self.plugin.run_harvest(sources, opts)
 
 
 # ----------------------------------- plugin -----------------------------------
@@ -709,70 +1025,92 @@ class ConfigHarvesterPlugin(BasePlugin):
     def on_plugin_load(self):
         self.add_menu_item(
             MenuItemData(
-                menu_type=MenuItemType.MESSAGE_CONTEXT_MENU,
-                text="Harvest configs from here",
-                on_click=self.on_harvest_click,
-                icon="msg_link",
-                item_id="config_harvester_item",
+                menu_type=MenuItemType.DRAWER_MENU,
+                text="Config Harvester",
+                on_click=self.on_open_hub,
+                icon="msg_list",
+                item_id="config_harvester_hub",
                 priority=17,
+            )
+        )
+        self.add_menu_item(
+            MenuItemData(
+                menu_type=MenuItemType.CHAT_ACTION_MENU,
+                text="Harvester: add / remove this chat",
+                on_click=self.on_toggle_source,
+                icon="msg_link",
+                item_id="config_harvester_toggle",
+                priority=16,
             )
         )
 
     def create_settings(self) -> List[Any]:
         items: List[Any] = [Header(text="Config Harvester")]
         try:
-            items.append(Divider(text=f"Config Harvester v{__version__} \u00B7 your last choices are remembered"))
+            items.append(Divider(text=f"v{__version__} \u00B7 open it from the side menu (\u2630). Your choices are remembered."))
         except Exception:
             log(f"{TAG} settings item failed: {traceback.format_exc()}")
         return items
 
-    def on_harvest_click(self, ctx: Dict[str, Any]):
+    # ---- stored sources ----
+    def load_sources_setting(self) -> List[List[Any]]:
         try:
-            message = ctx.get("message")
-            if message is None:
-                BulletinHelper.show_error("No message selected.")
-                return
-            start_id = int(message.getId())
-            dialog_id = ctx.get("dialog_id")
-            if dialog_id is None:
-                dialog_id = message.getDialogId()
-            dialog_id = int(dialog_id)
-            account = int(UserConfig.selectedAccount)
-            title = "Chat"
-            controller = get_messages_controller(account)
-            if dialog_id < 0:
-                chat = controller.getChat(-dialog_id)
-                if chat is not None:
-                    title = str(getattr(chat, "title", "") or "Chat")
-            else:
-                user = controller.getUser(dialog_id)
-                if user is not None:
-                    title = (str(getattr(user, "first_name", "") or "") + " " + str(getattr(user, "last_name", "") or "")).strip() or "Chat"
-            info = {"title": title, "start_id": start_id, "dialog_id": dialog_id, "account": account}
-
-            def open_sheet():
-                try:
-                    fragment = get_last_fragment()
-                    activity = fragment.getParentActivity() if fragment else None
-                    if not activity:
-                        BulletinHelper.show_error("Could not open the window, try again.")
-                        return
-                    HarvestSheet(self, activity, info).show()
-                except Exception:
-                    log(f"{TAG} open failed: {traceback.format_exc()}")
-                    BulletinHelper.show_error("Could not open Config Harvester.")
-
-            run_on_ui_thread(open_sheet)
+            data = json.loads(str(self.get_setting("sources_json", "[]") or "[]"))
+            return [[int(d), str(t)] for d, t in data]
         except Exception:
-            log(f"{TAG} click failed: {traceback.format_exc()}")
-            BulletinHelper.show_error("Could not read the selected message.")
+            return []
+
+    def save_sources_setting(self, sources: List[List[Any]]):
+        self.set_setting("sources_json", json.dumps([[int(d), str(t)] for d, t in sources], ensure_ascii=False))
+
+    # ---- menu handlers ----
+    def on_open_hub(self, ctx=None):
+        def open_sheet():
+            try:
+                fragment = get_last_fragment()
+                activity = fragment.getParentActivity() if fragment else None
+                if not activity:
+                    BulletinHelper.show_error("Could not open the window, try again.")
+                    return
+                HubSheet(self, activity).show()
+            except Exception:
+                log(f"{TAG} open failed: {traceback.format_exc()}")
+                BulletinHelper.show_error("Could not open Config Harvester.")
+
+        run_on_ui_thread(open_sheet)
+
+    def on_toggle_source(self, ctx: Dict[str, Any]):
+        try:
+            did = ctx.get("dialog_id")
+            if did is None and ctx.get("chatId"):
+                did = -int(ctx.get("chatId"))
+            if did is None and ctx.get("userId"):
+                did = int(ctx.get("userId"))
+            if did is None or int(did) >= 0:
+                BulletinHelper.show_error("Only channels and groups can be sources.")
+                return
+            did = int(did)
+            mc = get_messages_controller(int(UserConfig.selectedAccount))
+            chat = get_chat(mc, did)
+            title = str(_g(chat, "title", "") or "Chat") if chat is not None else "Chat"
+            sources = self.load_sources_setting()
+            if any(s[0] == did for s in sources):
+                sources = [s for s in sources if s[0] != did]
+                BulletinHelper.show_info(f"Removed from sources: {title}")
+            else:
+                sources.append([did, title])
+                BulletinHelper.show_success(f"Added to sources: {title}")
+            self.save_sources_setting(sources)
+        except Exception:
+            log(f"{TAG} toggle failed: {traceback.format_exc()}")
+            BulletinHelper.show_error("Could not update the sources.")
 
     # ---- pipeline ----
-    def run_harvest(self, info, start_id, end_id, opts):
-        account = info["account"]
-        peer = get_messages_controller(account).getInputPeer(info["dialog_id"])
-        spinner = {"builder": None}
-        scanner_ref = {"s": None}
+    def run_harvest(self, sources: List[List[Any]], opts: Dict[str, Any]):
+        account = int(UserConfig.selectedAccount)
+        mc = get_messages_controller(account)
+        cutoff = int(time.time()) - opts["max_age"] * 86400 if opts["max_age"] else 0
+        state = {"i": 0, "items": [], "scanned": 0, "failed": [], "cancelled": False, "scanner": None, "builder": None, "ok": 0}
 
         def show_spinner():
             try:
@@ -781,79 +1119,102 @@ class ConfigHarvesterPlugin(BasePlugin):
                 if not activity:
                     return
                 builder = AlertDialogBuilder(activity, AlertDialogBuilder.ALERT_TYPE_SPINNER)
-                builder.set_title("Scanning\u2026")
+                builder.set_title("Collecting configs\u2026")
                 builder.set_message("Starting")
 
                 def on_cancel(bld, which):
-                    if scanner_ref["s"]:
-                        scanner_ref["s"].cancel()
+                    state["cancelled"] = True
+                    if state["scanner"]:
+                        state["scanner"].cancel()
                     bld.dismiss()
 
                 builder.set_negative_button("Cancel", on_cancel)
                 builder.show()
-                spinner["builder"] = builder
+                state["builder"] = builder
             except Exception:
                 log(f"{TAG} spinner failed: {traceback.format_exc()}")
 
-        def close_spinner():
-            try:
-                if spinner["builder"]:
-                    spinner["builder"].dismiss()
-            except Exception:
-                pass
-
-        def on_progress(scanned, found):
+        def set_message(text):
             def update():
                 try:
-                    if spinner["builder"]:
-                        spinner["builder"].set_message(f"{scanned} messages scanned \u00B7 {found} configs found")
+                    if state["builder"]:
+                        state["builder"].set_message(text)
                 except Exception:
                     pass
             run_on_ui_thread(update)
 
-        def on_done(items, scanned, error, capped, cancelled):
-            run_on_ui_thread(close_spinner)
-            if cancelled:
+        def close_spinner():
+            try:
+                if state["builder"]:
+                    state["builder"].dismiss()
+            except Exception:
+                pass
+
+        def next_source():
+            if state["cancelled"]:
+                run_on_ui_thread(close_spinner)
                 run_on_ui_thread(lambda: BulletinHelper.show_info("Cancelled."))
                 return
-            if error and not items:
-                run_on_ui_thread(lambda: BulletinHelper.show_error(f"Scan failed: {error}"))
+            if state["i"] >= len(sources):
+                run_on_ui_thread(close_spinner)
+                run_on_queue(lambda: self._deliver(sources, state, opts))
                 return
-            sc = scanner_ref["s"]
-            if not items and sc is not None and sc.first_error:
-                problem = sc.first_error
-                run_on_ui_thread(lambda: BulletinHelper.show_error(f"Could not read messages: {problem}"))
+            did, title = int(sources[state["i"]][0]), str(sources[state["i"]][1])
+            index = state["i"] + 1
+            label = f"Source {index}/{len(sources)} \u00B7 {title}"
+            set_message(label)
+            try:
+                peer = mc.getInputPeer(did)
+            except Exception:
+                state["failed"].append(title)
+                state["i"] += 1
+                next_source()
                 return
-            run_on_queue(lambda: self._deliver(info, items, scanned, capped, error, opts))
+
+            def on_progress(scanned, found):
+                set_message(f"{label}\n{scanned} messages \u00B7 {found + len(state['items'])} configs so far")
+
+            def on_done(items, scanned, error, cancelled):
+                state["scanned"] += scanned
+                if error and not items:
+                    state["failed"].append(title)
+                else:
+                    state["ok"] += 1
+                state["items"].extend(items)
+                state["i"] += 1
+                next_source()
+
+            scanner = LatestScanner(account, peer, opts["per_source"], cutoff, on_progress, on_done)
+            state["scanner"] = scanner
+            scanner.start()
 
         run_on_ui_thread(show_spinner)
-        scanner = ConfigScanner(account, peer, start_id, end_id, on_progress, on_done)
-        scanner_ref["s"] = scanner
-        scanner.start()
+        next_source()
 
-    def _deliver(self, info, items, scanned, capped, error, opts):
+    def _deliver(self, sources, state, opts):
         try:
-            configs, stats, counts = process_configs(items, opts["protos"], opts["dedupe"], opts["skip_insecure"], opts["newest_first"])
+            configs, stats, counts = process_configs(
+                state["items"], opts["protos"], opts["dedupe"], opts["skip_insecure"], opts["newest_first"], opts["keep"])
+            failed = state["failed"]
+            note = f" \u00B7 {len(failed)} source{'s' if len(failed) != 1 else ''} could not be read" if failed else ""
             if not configs:
-                run_on_ui_thread(lambda: BulletinHelper.show_info(f"No matching configs ({scanned} messages scanned, {stats['found']} found before filters)."))
+                msg = f"No matching configs ({state['scanned']} messages read, {stats['found']} found before filters){note}"
+                run_on_ui_thread(lambda: BulletinHelper.show_info(msg))
                 return
             text = render_output(configs, opts["fmt"])
-            summary = summary_line(len(configs), stats, counts)
-            note = " \u00B7 scan stopped early" if error else (" \u00B7 safety limit reached" if capped else "")
-            action = opts["action"]
-            fell_back = False
+            summary = summary_line(len(configs), stats, counts, state["ok"])
+            action, fell_back = opts["action"], False
             if action == "copy" and len(text) > CLIPBOARD_LIMIT:
                 action, fell_back = "file", True
             if action == "copy":
                 run_on_ui_thread(lambda: (copy_to_clipboard(text), BulletinHelper.show_success(summary + note)))
                 return
             cache = str(ApplicationLoader.applicationContext.getCacheDir().getAbsolutePath())
-            slug = re.sub(r"[^\w\-]+", "_", info["title"], flags=re.UNICODE).strip("_")[:30] or "chat"
-            path = os.path.join(cache, f"configs_{slug}_{time.strftime('%Y%m%d_%H%M%S')}.txt")
+            path = os.path.join(cache, f"configs_{time.strftime('%Y%m%d_%H%M%S')}.txt")
             with open(path, "w", encoding="utf-8") as fh:
                 fh.write(text)
-            saved_peer = int(UserConfig.getInstance(info["account"]).getClientUserId())
-            send_document(saved_peer, path, caption=f"{summary} \u00B7 {info['title']}")
+            saved_peer = int(UserConfig.getInstance(UserConfig.selectedAccount).getClientUserId())
+            send_document(saved_peer, path, caption=summary)
             msg = ("Too long to copy, sent as a file: " if fell_back else "Sent to Saved Messages: ") + summary + note
             run_on_ui_thread(lambda: BulletinHelper.show_success(msg))
         except Exception:
