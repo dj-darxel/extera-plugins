@@ -1,7 +1,7 @@
 {
   "schema": 1,
   "name": "Vira Plugins",
-  "description": "V2Ray tools for chats.",
+  "description": "Handy tools for chats: V2Ray Toolkit and Media Exporter.",
   "author": "Vira",
   "homepage": "https://github.com/dj-darxel/extera-plugins",
   "plugins": [
@@ -21,6 +21,24 @@
       "sha256": "567b022429393b18e5c8641bec6b66d0c7d33979bca6068cbc8b6238fc45310b",
       "size": 26507,
       "updated_at": "2026-12-19T04:19:52Z"
+    },
+    {
+      "id": "media_exporter",
+      "name": "Media Exporter",
+      "description": "Scan a range of a channel or chat and export its videos, voices and files (name, time, format, caption) to a sorted .txt file.",
+      "author": "Vira",
+      "version": "1.0.0",
+      "icon": "exteraPlugins/1",
+      "app_version": ">=12.5.1",
+      "sdk_version": ">=1.4.4.3",
+      "category": [
+        "tools",
+        "chats"
+      ],
+      "file": "media_exporter.plugin",
+      "sha256": "ca2627326acd60ba82ed412b47b703604896e6c058fb73c8ab23e5536a26912d",
+      "size": 28880,
+      "updated_at": "2026-12-19T04:51:39Z"
     }
   ]
 }
